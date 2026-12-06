@@ -17,7 +17,7 @@ pub fn is_windows() -> bool {
 pub fn clipboard_read() -> Result<String> {
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     unsafe {
         OpenClipboard(None).map_err(|e| HarnessError::Tool(format!("OpenClipboard: {e}")))?;
         let result = (|| -> Result<String> {
@@ -27,13 +27,16 @@ pub fn clipboard_read() -> Result<String> {
                 return Ok(String::new());
             }
             let hglobal = HGLOBAL(handle.0);
+            // Never scan past the allocation: another process can publish a
+            // CF_UNICODETEXT block without a NUL terminator.
+            let max_units = (GlobalSize(hglobal) as usize) / std::mem::size_of::<u16>();
             let ptr = GlobalLock(hglobal);
             if ptr.is_null() {
                 return Err(HarnessError::Tool("clipboard GlobalLock failed".into()));
             }
             let mut len = 0usize;
             let wide = ptr as *const u16;
-            while *wide.add(len) != 0 && len < 16 * 1024 * 1024 {
+            while len < max_units && *wide.add(len) != 0 {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(wide, len);
@@ -202,17 +205,26 @@ Walk $root 0 | ConvertTo-Json -Depth 12 -Compress
     Ok(v)
 }
 
+/// PowerShell single-quoted literal. Inside single quotes PowerShell expands
+/// nothing; the only escape is doubling the quote. JSON double quotes are NOT
+/// safe here because `$(...)` is evaluated inside them.
+fn ps_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
 pub async fn open_app(target: &str, args: Option<&str>) -> Result<()> {
-    let target_json = serde_json::to_string(target)?;
-    let args_json = serde_json::to_string(args.unwrap_or(""))?;
-    let script = format!("Start-Process -FilePath {target_json} -ArgumentList {args_json}");
+    let script = format!(
+        "Start-Process -FilePath {} -ArgumentList {}",
+        ps_literal(target),
+        ps_literal(args.unwrap_or(""))
+    );
     let _ = run_powershell(&script, 20).await?;
     Ok(())
 }
 
 pub async fn notify(title: &str, message: &str) -> Result<()> {
-    let title_json = serde_json::to_string(title)?;
-    let msg_json = serde_json::to_string(message)?;
+    let title_json = ps_literal(title);
+    let msg_json = ps_literal(message);
     // Best-effort Windows toast via the built-in WinRT notification API.
     let script = format!(
         r#"$ErrorActionPreference='Stop'
@@ -255,10 +267,16 @@ pub async fn memory_status() -> Value {
 }
 
 pub async fn gpu_status() -> Value {
-    let output = tokio::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=index,name,memory.total,memory.used,utilization.gpu", "--format=csv,noheader,nounits"])
-        .output()
-        .await;
+    // nvidia-smi can hang on a reset/stuck driver; /api/state polls this on
+    // every request, so bound it instead of blocking the GUI.
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=index,name,memory.total,memory.used,utilization.gpu", "--format=csv,noheader,nounits"])
+            .output(),
+    )
+    .await
+    .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "nvidia-smi timed out")));
     match output {
         Ok(o) if o.status.success() => {
             let text = String::from_utf8_lossy(&o.stdout);

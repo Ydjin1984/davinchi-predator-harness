@@ -235,7 +235,9 @@ impl AnthropicProvider {
         }
 
         let mut bytes = resp.bytes_stream();
-        let mut buffer = String::new();
+        // Buffer raw bytes: a chunk boundary can split a multi-byte UTF-8
+        // character, and from_utf8_lossy would turn Cyrillic into U+FFFD.
+        let mut buffer: Vec<u8> = Vec::new();
         let mut current_tool: Option<(usize, String, String)> = None;
         let mut usage_in = 0u64;
         let mut usage_out = 0u64;
@@ -248,9 +250,9 @@ impl AnthropicProvider {
                     return Err(HarnessError::Network(msg));
                 }
             };
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim_end_matches('\r').to_string();
+            buffer.extend_from_slice(&chunk);
+            while let Some(pos) = buffer.iter().position(|v| *v == b'\n') {
+                let line = String::from_utf8_lossy(&buffer[..pos]).trim_end_matches('\r').to_string();
                 buffer.drain(..=pos);
                 let Some(data) = line.strip_prefix("data:") else { continue };
                 let data = data.trim();

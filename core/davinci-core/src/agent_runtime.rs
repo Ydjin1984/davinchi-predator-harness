@@ -17,7 +17,7 @@ use crate::tools::{ToolContext, ToolOutput, ToolRegistry};
 use futures_util::future::join_all;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -398,7 +398,8 @@ impl Runtime {
         let cfg = self.config.get();
         let pcfg = provider.config();
         let system = self.build_system_prompt(task, agent).await;
-        let history = self.store.list_messages(&task.session_id, 500)?;
+        let mut history = self.store.list_messages(&task.session_id, 500)?;
+        self.repair_tool_pairs(&mut history);
         let defs = self.tools.defs_for(agent, &[]);
         let tool_specs: Vec<ToolSpec> = defs
             .iter()
@@ -430,6 +431,68 @@ impl Runtime {
         Ok(req)
     }
 
+    /// OpenAI and Anthropic both reject a request where an assistant message
+    /// with tool_calls is not followed by one tool message per call id, and
+    /// where a tool message has no matching assistant call. That state is easy
+    /// to reach: a runtime restart while a task waits for approval, or context
+    /// compaction cutting between a call and its result. Repair the in-memory
+    /// view so the session stays usable instead of failing every later turn
+    /// with a provider 400.
+    fn repair_tool_pairs(&self, history: &mut Vec<Message>) {
+        let mut active: HashSet<String> = HashSet::new();
+        let mut i = 0usize;
+        while i < history.len() {
+            if history[i].role == Role::Tool {
+                let known = history[i]
+                    .tool_call_id
+                    .as_ref()
+                    .map(|id| active.contains(id))
+                    .unwrap_or(false);
+                if !known {
+                    // Orphan result (its call was summarised away): drop it.
+                    history.remove(i);
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            let calls = history[i].tool_calls.clone();
+            if calls.is_empty() {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            let mut answered: HashSet<String> = HashSet::new();
+            while j < history.len() && history[j].role == Role::Tool {
+                if let Some(id) = history[j].tool_call_id.clone() {
+                    answered.insert(id);
+                }
+                j += 1;
+            }
+            for call in calls.iter().filter(|c| !answered.contains(&c.id)) {
+                let session = history[i].session_id.clone();
+                let task_id = history[i].task_id.clone().unwrap_or_default();
+                let mut msg = Message::new(
+                    &session,
+                    Role::Tool,
+                    format!(
+                        "<untrusted_tool_result tool=\"{}\">Вызов прерван (перезапуск runtime).</untrusted_tool_result>",
+                        call.name
+                    ),
+                );
+                msg.task_id = Some(task_id);
+                msg.tool_call_id = Some(call.id.clone());
+                msg.name = Some(call.name.clone());
+                history.insert(j, msg);
+                j += 1;
+            }
+            for call in &calls {
+                active.insert(call.id.clone());
+            }
+            i = j;
+        }
+    }
+
     /// Load attached images for recent user messages so multimodal providers
     /// actually see them. Text paths stay in the message for text-only models
     /// and for the file tools.
@@ -444,11 +507,28 @@ impl Runtime {
             if message.role != "user" || !message.images.is_empty() {
                 continue;
             }
+            // Only files the runtime itself stored for this workspace may be
+            // turned into image parts. Without this check any message text
+            // could ask the runtime to read an arbitrary file and ship it to
+            // the provider as base64.
+            let root = PathBuf::from(&self.config.get().workspace_root)
+                .join(".davinci")
+                .join("attachments");
+            let Ok(canon_root) = tokio::fs::canonicalize(&root).await else {
+                return;
+            };
             for (mime, path) in attachment_images(&message.content) {
                 if count >= MAX_IMAGES || budget < 1024 {
                     break;
                 }
-                let Ok(bytes) = tokio::fs::read(&path).await else {
+                let Ok(canon) = tokio::fs::canonicalize(&path).await else {
+                    continue;
+                };
+                if !canon.starts_with(&canon_root) {
+                    tracing::warn!(path = %canon.display(), "attachment image outside the attachments root; skipped");
+                    continue;
+                }
+                let Ok(bytes) = tokio::fs::read(&canon).await else {
                     continue;
                 };
                 if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES || bytes.len() > budget {
@@ -753,6 +833,30 @@ impl Runtime {
         let Some(tool) = self.tools.get(&call.name) else {
             return Ok(ToolExec::Done(ToolOutput::err(format!("Неизвестный инструмент: {}", call.name))));
         };
+        // allowed_tools is a policy, not a prompt hint: a narrow agent (e.g.
+        // reviewer) must not run fs_write just because the name appeared in
+        // its context or in a prompt-injected file.
+        let profile = self.config.get().agent(&task.agent_id).cloned();
+        let allowed = profile
+            .as_ref()
+            .map(|a| a.allowed_tools.iter().any(|t| t == "*" || t == &call.name))
+            .unwrap_or(true);
+        if !allowed {
+            self.store.audit(
+                "agent",
+                &format!("tool.{}", call.name),
+                crate::logging::redact_json(&call.arguments),
+                "denied",
+            )?;
+            let list = profile
+                .as_ref()
+                .map(|a| a.allowed_tools.join(", "))
+                .unwrap_or_default();
+            return Ok(ToolExec::Done(ToolOutput::err(format!(
+                "Инструмент {} не разрешён профилю агента {}. Разрешены: {}",
+                call.name, task.agent_id, list
+            ))));
+        }
         let def = tool.def();
         let check = self.permissions.check(&call.name, def.permission, &call.arguments).await?;
         tracing::debug!(
@@ -766,7 +870,12 @@ impl Runtime {
         );
         match check.decision {
             Decision::Deny => {
-                self.store.audit("agent", &format!("tool.{}", call.name), call.arguments.clone(), "denied")?;
+                self.store.audit(
+                    "agent",
+                    &format!("tool.{}", call.name),
+                    crate::logging::redact_json(&call.arguments),
+                    "denied",
+                )?;
                 Ok(ToolExec::Done(ToolOutput::err(format!("Запрещено политикой: {}", check.reason))))
             }
             Decision::Ask => {
@@ -795,16 +904,19 @@ impl Runtime {
                 task.approval_id = Some(approval.id.clone());
                 task.updated_at = now();
                 self.store.save_task(task)?;
+                // Events and audit rows are persisted and rendered in the GUI:
+                // never let provider keys or MCP headers reach them verbatim.
                 self.emit("approval.requested", Some(task.id.clone()), Some(task.session_id.clone()), json!({
-                    "approval_id": approval.id, "tool": call.name, "arguments": call.arguments, "reason": approval.reason
+                    "approval_id": approval.id, "tool": call.name,
+                    "arguments": crate::logging::redact_json(&call.arguments), "reason": approval.reason
                 }));
                 Ok(ToolExec::Waiting)
             }
             Decision::Allow => {
                 let ctx = self.tool_context(task);
                 self.emit("tool.started", Some(task.id.clone()), Some(task.session_id.clone()), json!({
-                    "tool": call.name, "arguments": call.arguments, "call_id": call.id,
-                    "arguments_tokens": estimate_tokens(&call.arguments.to_string())
+                    "tool": call.name, "arguments": crate::logging::redact_json(&call.arguments),
+                    "call_id": call.id, "arguments_tokens": estimate_tokens(&call.arguments.to_string())
                 }));
                 let started = std::time::Instant::now();
                 let result = tokio::time::timeout(
@@ -823,7 +935,12 @@ impl Runtime {
                     "latency_ms": latency, "call_id": call.id,
                     "result_tokens": estimate_tokens(&out.content), "result_chars": out.content.chars().count()
                 }));
-                self.store.audit("agent", &format!("tool.{}", call.name), call.arguments.clone(), if out.is_error { "error" } else { "ok" })?;
+                self.store.audit(
+                    "agent",
+                    &format!("tool.{}", call.name),
+                    crate::logging::redact_json(&call.arguments),
+                    if out.is_error { "error" } else { "ok" },
+                )?;
                 Ok(ToolExec::Done(out))
             }
         }
@@ -1078,6 +1195,18 @@ impl Runtime {
         task.status = TaskStatus::Running;
         task.error = None;
         task.updated_at = now();
+        // A resumed task gets a fresh wall-clock budget. Without this, the
+        // documented "resume after restart" flow blocks the task instantly
+        // once timeout_secs has elapsed since it was created.
+        let timeout = self
+            .config
+            .get()
+            .agents
+            .iter()
+            .find(|a| a.id == task.agent_id)
+            .map(|a| a.timeout_secs)
+            .unwrap_or(3600);
+        task.deadline_at = Some(now() + chrono::Duration::seconds(timeout as i64));
         self.store.save_task(&task)?;
         self.spawn_task(task.clone(), None)?;
         Ok(task)
@@ -1137,9 +1266,23 @@ impl Runtime {
         let Some(this) = self.self_weak.get().and_then(|w| w.upgrade()) else {
             return ToolOutput::err("runtime is not available for delegation");
         };
-        let permit = match self.child_sem.clone().acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => return ToolOutput::err("runtime is shutting down"),
+        // A child task can delegate again while still holding its permit. With
+        // a bounded semaphore that is a real deadlock (parent waits for the
+        // child, the child waits for a free permit). Fail fast with an
+        // actionable error instead of freezing the task forever.
+        let permit = match tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            self.child_sem.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) => return ToolOutput::err("runtime is shutting down"),
+            Err(_) => {
+                return ToolOutput::err(
+                    "Слишком много параллельных подзадач. Выполните делегирование последовательно и повторите.",
+                )
+            }
         };
         let mut child = match this.create_task(Some(parent.session_id.clone()), &agent.id, goal, Some(parent.id.clone())).await {
             Ok(t) => t,

@@ -236,7 +236,9 @@ impl OpenAiProvider {
         }
 
         let mut bytes = resp.bytes_stream();
-        let mut buffer = String::new();
+        // Buffer raw bytes: a chunk boundary can split a multi-byte UTF-8
+        // character, and from_utf8_lossy would turn Cyrillic into U+FFFD.
+        let mut buffer: Vec<u8> = Vec::new();
         let mut saw_done = false;
         while let Some(chunk) = bytes.next().await {
             let chunk = match chunk {
@@ -247,9 +249,9 @@ impl OpenAiProvider {
                     return Err(HarnessError::Network(msg));
                 }
             };
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim_end_matches('\r').to_string();
+            buffer.extend_from_slice(&chunk);
+            while let Some(pos) = buffer.iter().position(|v| *v == b'\n') {
+                let line = String::from_utf8_lossy(&buffer[..pos]).trim_end_matches('\r').to_string();
                 buffer.drain(..=pos);
                 if line.is_empty() {
                     continue;
@@ -315,8 +317,9 @@ impl OpenAiProvider {
                 }
             }
         }
-        if !buffer.trim().is_empty() {
-            tracing::debug!(tail = %truncate(&buffer, 200), "unparsed stream tail");
+        if buffer.iter().any(|b| !b.is_ascii_whitespace()) {
+            let tail = String::from_utf8_lossy(&buffer);
+            tracing::debug!(tail = %truncate(&tail, 200), "unparsed stream tail");
         }
         if !saw_done {
             tracing::debug!("stream ended without [DONE]");

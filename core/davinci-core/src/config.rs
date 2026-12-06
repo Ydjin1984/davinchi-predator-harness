@@ -29,7 +29,11 @@ pub const DEFAULT_WORKER_PROMPT: &str = r#"Ты — Worker. Выполни ро�
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiConfig {
     pub host: String,
+    #[serde(default)]
     pub port: u16,
+    /// Not exposed by GET /api/config; a read-modify-write PUT omits it and
+    /// the server keeps the current token instead of blanking it.
+    #[serde(default)]
     pub token: String,
 }
 

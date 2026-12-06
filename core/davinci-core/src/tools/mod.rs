@@ -98,10 +98,10 @@ impl ToolRegistry {
     pub fn defs_for(&self, agent: &AgentProfile, mcp_tools: &[ToolDef]) -> Vec<ToolDef> {
         let mut all = self.all_defs();
         all.extend_from_slice(mcp_tools);
-        let allowed = |name: &str| {
-            agent.allowed_tools.iter().any(|a| a == "*" || a == name)
-                || name.starts_with("mcp__")
-        };
+        // The same predicate is enforced at execution time (agent_runtime
+        // execute_one): the prompt must never advertise a tool the profile
+        // is not allowed to run.
+        let allowed = |name: &str| agent.allowed_tools.iter().any(|a| a == "*" || a == name);
         all.into_iter().filter(|d| d.enabled && allowed(&d.name)).collect()
     }
 

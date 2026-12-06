@@ -240,11 +240,19 @@ impl Store {
     }
 
     pub fn delete_session(&self, id: &str) -> Result<()> {
-        let c = self.conn.lock();
-        c.execute("DELETE FROM messages WHERE session_id=?1", params![id])?;
-        c.execute("DELETE FROM task_events WHERE session_id=?1", params![id])?;
-        c.execute("DELETE FROM tasks WHERE session_id=?1", params![id])?;
-        c.execute("DELETE FROM sessions WHERE id=?1", params![id])?;
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        // Approvals of the deleted tasks would otherwise stay pending forever
+        // and make /api/approvals return rows that can no longer be resolved.
+        tx.execute(
+            "DELETE FROM approvals WHERE task_id IN (SELECT id FROM tasks WHERE session_id=?1)",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM messages WHERE session_id=?1", params![id])?;
+        tx.execute("DELETE FROM task_events WHERE session_id=?1", params![id])?;
+        tx.execute("DELETE FROM tasks WHERE session_id=?1", params![id])?;
+        tx.execute("DELETE FROM sessions WHERE id=?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -265,9 +273,14 @@ impl Store {
 
     pub fn list_messages(&self, session_id: &str, limit: usize) -> Result<Vec<Message>> {
         let c = self.conn.lock();
+        // LIMIT must keep the END of the conversation: a long session is
+        // useless to both the model and the GUI if we return its first N
+        // messages. Select the newest N, then restore chronological order.
         let mut stmt = c.prepare(
-            "SELECT id,session_id,task_id,role,content,name,tool_calls,tool_call_id,created_at,tokens
-             FROM messages WHERE session_id=?1 ORDER BY created_at ASC, rowid ASC LIMIT ?2",
+            "SELECT id,session_id,task_id,role,content,name,tool_calls,tool_call_id,created_at,tokens,rid FROM (
+                 SELECT rowid AS rid, id,session_id,task_id,role,content,name,tool_calls,tool_call_id,created_at,tokens
+                 FROM messages WHERE session_id=?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2
+             ) ORDER BY created_at ASC, rid ASC",
         )?;
         let rows = stmt.query_map(params![session_id, limit as i64], map_message)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -937,6 +950,25 @@ mod tests {
         t.status = TaskStatus::Completed;
         s.save_task(&t).unwrap();
         assert_eq!(s.get_task(&t.id).unwrap().unwrap().status, TaskStatus::Completed);
+    }
+
+    #[test]
+    fn list_messages_keeps_the_newest_window() {
+        let s = Store::open_in_memory().unwrap();
+        let sess = Session::new("long", "orchestrator");
+        s.create_session(&sess).unwrap();
+        for i in 0..40 {
+            let m = Message::new(&sess.id, Role::User, format!("message {i}"));
+            s.add_message(&m).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let last = s.list_messages(&sess.id, 10).unwrap();
+        assert_eq!(last.len(), 10);
+        // Newest window, still in chronological order.
+        assert_eq!(last[9].content, "message 39");
+        assert_eq!(last[0].content, "message 30");
+        // The unbounded read is unaffected.
+        assert_eq!(s.list_messages(&sess.id, 1000).unwrap().len(), 40);
     }
 
     #[test]

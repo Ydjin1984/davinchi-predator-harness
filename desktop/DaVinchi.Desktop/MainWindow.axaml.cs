@@ -47,6 +47,8 @@ public partial class MainWindow : Window
     private readonly List<JsonElement> _providers = new();
     private string _language = "ru";
     private bool _streaming;
+    private bool _sending;
+    private bool _assistantCommitted;
     private TrayIcon? _tray;
     private DispatcherTimer? _hotkeyTimer;
     private bool _pttActive;
@@ -307,17 +309,36 @@ public partial class MainWindow : Window
     private async Task StreamEventsAsync()
     {
         if (_api == null) return;
-        try
+        var failures = 0;
+        while (!_cts.IsCancellationRequested)
         {
-            await foreach (var ev in _api.StreamAsync("/api/events", _cts.Token))
+            try
             {
-                await Dispatcher.UIThread.InvokeAsync(() => HandleEvent(ev));
+                await foreach (var ev in _api.StreamAsync("/api/events", _cts.Token))
+                {
+                    failures = 0;
+                    await Dispatcher.UIThread.InvokeAsync(() => HandleEvent(ev));
+                }
+                if (_cts.IsCancellationRequested) break;
+                // The server closed the stream. Without a retry the window
+                // stays in "streaming" forever with a disabled send button.
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    if (_streaming) FinishStreaming();
+                    SetStatus("Соединение с runtime потеряно. Переподключение…");
+                });
             }
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
-        {
-            await Dispatcher.UIThread.InvokeAsync(() => SetStatus("Поток событий остановлен: " + ex.Message));
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex)
+            {
+                await Dispatcher.UIThread.InvokeAsync(() => SetStatus("Поток событий: " + ex.Message));
+            }
+            try
+            {
+                var delay = TimeSpan.FromSeconds(Math.Min(5, 1 + failures++));
+                await Task.Delay(delay, _cts.Token);
+            }
+            catch (OperationCanceledException) { break; }
         }
     }
 
@@ -488,8 +509,23 @@ public partial class MainWindow : Window
     {
         if (_suppressSessionSelection) return;
         if (SessionsList.SelectedItem is not ListBoxItem item || item.Tag is not string id) return;
-        if (_streaming) return;
-        await OpenSessionAsync(id);
+        if (_streaming)
+        {
+            // Keep the list in sync with what is actually on screen.
+            _suppressSessionSelection = true;
+            try { /* selection is restored below when the task finishes */ }
+            finally { _suppressSessionSelection = false; }
+            return;
+        }
+        try
+        {
+            await OpenSessionAsync(id);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("ERROR", "Open session failed", ex);
+            SetStatus("Не удалось открыть сессию: " + ex.Message);
+        }
     }
 
     private async Task OpenSessionAsync(string id)
@@ -545,18 +581,28 @@ public partial class MainWindow : Window
     private async void OnInputPasteKeyDown(object? sender, KeyEventArgs e)
     {
         if (e.Key != Key.V || !e.KeyModifiers.HasFlag(KeyModifiers.Control)) return;
-        e.Handled = true;
-        if (await TryAttachClipboardAsync()) return;
-        var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
-        var text = clipboard == null ? null : await clipboard.TryGetTextAsync();
-        if (string.IsNullOrEmpty(text)) return;
-        var start = Math.Min(InputBox.SelectionStart, InputBox.SelectionEnd);
-        var length = Math.Abs(InputBox.SelectionEnd - InputBox.SelectionStart);
-        var current = InputBox.Text ?? "";
-        if (start < 0 || start > current.Length) start = current.Length;
-        if (start + length > current.Length) length = 0;
-        InputBox.Text = current.Remove(start, length).Insert(start, text);
-        InputBox.CaretIndex = start + text.Length;
+        try
+        {
+            e.Handled = true;
+            if (await TryAttachClipboardAsync()) return;
+            var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+            var text = clipboard == null ? null : await clipboard.TryGetTextAsync();
+            if (string.IsNullOrEmpty(text)) return;
+            var start = Math.Min(InputBox.SelectionStart, InputBox.SelectionEnd);
+            var length = Math.Abs(InputBox.SelectionEnd - InputBox.SelectionStart);
+            var current = InputBox.Text ?? "";
+            if (start < 0 || start > current.Length) start = current.Length;
+            if (start + length > current.Length) length = 0;
+            InputBox.Text = current.Remove(start, length).Insert(start, text);
+            InputBox.CaretIndex = start + text.Length;
+        }
+        catch (Exception ex)
+        {
+            // Clipboard access is owned by another process and can fail at any
+            // time; an exception here must not take the window down.
+            DebugLog.Write("ERROR", "Paste failed", ex);
+            SetStatus("Вставка: " + ex.Message);
+        }
     }
 
     private async void OnInputKeyDown(object? sender, KeyEventArgs e)
@@ -570,10 +616,15 @@ public partial class MainWindow : Window
 
     private async Task SendAsync()
     {
-        if (_api == null || _streaming) return;
+        if (_api == null || _streaming || _sending) return;
         var text = InputBox.Text?.Trim() ?? "";
         var pending = _pendingAttachments.ToList();
         if (string.IsNullOrEmpty(text) && pending.Count == 0) return;
+        // Guard the whole preparation phase: session creation and the upload
+        // await before _streaming flips, so a second click used to create a
+        // second session and re-upload the same files.
+        _sending = true;
+        SendButton.IsEnabled = false;
         InputBox.Text = "";
         DebugLog.Write("INFO", $"Send: agent={SelectedAgentId()} chars={text.Length} files={pending.Count} session={_sessionId ?? "-"}");
         try
@@ -648,7 +699,16 @@ public partial class MainWindow : Window
             DebugLog.Write("ERROR", "Send failed", ex);
             SetStatus("Не удалось отправить: " + ex.Message);
             AddSystemBubble("Ошибка отправки: " + ex.Message);
+            // The text box was cleared before the upload; give the user their
+            // draft back instead of losing it on a failed attachment upload.
+            if (string.IsNullOrEmpty(InputBox.Text) && !string.IsNullOrEmpty(text))
+                InputBox.Text = text;
             FinishStreaming();
+        }
+        finally
+        {
+            _sending = false;
+            SendButton.IsEnabled = !_streaming;
         }
     }
 
@@ -738,11 +798,15 @@ public partial class MainWindow : Window
         MetricGenTps.Text = "—";
         MetricInput.Text = "—";
         MetricOutput.Text = "—";
+        MetricTotals.Text = "—";
+        _lastUsage = (0, 0);
+        _lastContextTotal = 0;
     }
 
     private void StartAssistantBubble()
     {
         _assistantRaw = "";
+        _assistantCommitted = false;
         _assistantText = new SelectableTextBlock { Text = "", TextWrapping = TextWrapping.Wrap, FontSize = 13, LineHeight = 20 };
         var stack = new StackPanel { Spacing = 6 };
         stack.Children.Add(MessageHeader("DAVINCHI PREDATOR · AGENT", "#E11D2E", () => _assistantRaw));
@@ -786,6 +850,18 @@ public partial class MainWindow : Window
         var stack = new StackPanel { Spacing = 6 };
         stack.Children.Add(MessageHeader("DAVINCHI PREDATOR · AGENT", "#E11D2E", () => _assistantRaw));
         stack.Children.Add(MarkdownRenderer.Build(text));
+        // Keep a live block at the end of the bubble. message.completed arrives
+        // on every agent iteration; without this the next deltas would be
+        // written into a TextBlock that is no longer in the visual tree and the
+        // streamed text would silently disappear until the following iteration.
+        _assistantText = new SelectableTextBlock
+        {
+            Text = "",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 13,
+            LineHeight = 20,
+        };
+        stack.Children.Add(_assistantText);
         _assistantBubble!.Child = stack;
         AttachCopyMenu(_assistantBubble, () => _assistantRaw);
         ScrollToEnd();
@@ -967,7 +1043,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void AddAttachmentPaths(IEnumerable<string?> paths)
+    private int AddAttachmentPaths(IEnumerable<string?> paths)
     {
         var added = 0;
         foreach (var raw in paths)
@@ -1002,6 +1078,7 @@ public partial class MainWindow : Window
         }
         RenderAttachmentTray();
         if (added > 0) SetStatus($"Вложений в очереди: {_pendingAttachments.Count}.");
+        return added;
     }
 
     private void ClearPendingAttachments()
@@ -1066,11 +1143,8 @@ public partial class MainWindow : Window
             if (files != null && files.Any())
             {
                 var paths = files.Select(f => f.TryGetLocalPath()).Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
-                if (paths.Count > 0)
-                {
-                    AddAttachmentPaths(paths);
+                if (paths.Count > 0 && AddAttachmentPaths(paths) > 0)
                     return true;
-                }
             }
         }
         catch { }
@@ -1082,15 +1156,21 @@ public partial class MainWindow : Window
             {
                 var temp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"davinci-paste-{Guid.NewGuid():N}.png");
                 bitmap.Save(temp);
-                AddAttachmentPaths(new[] { temp });
-                var added = _pendingAttachments.LastOrDefault();
-                if (added != null)
+                // Mark only the entry we just created. Touching the last item in
+                // the list would mark a user's file as temporary and delete it.
+                if (AddAttachmentPaths(new[] { temp }) > 0)
                 {
-                    added.Temporary = true;
-                    added.Name = "clipboard.png";
+                    var pasted = _pendingAttachments.LastOrDefault(a => a.Path == temp);
+                    if (pasted != null)
+                    {
+                        pasted.Temporary = true;
+                        pasted.Name = "clipboard.png";
+                    }
+                    RenderAttachmentTray();
+                    return true;
                 }
-                RenderAttachmentTray();
-                return true;
+                try { File.Delete(temp); } catch { }
+                return false;
             }
         }
         catch { }
@@ -1753,12 +1833,19 @@ public partial class MainWindow : Window
     {
         FlushAssistantDelta();
         _deltaTimer?.Stop();
+        var wasStreaming = _streaming;
         _streaming = false;
         SendButton.IsEnabled = true;
         StopButton.IsEnabled = false;
-        if (!string.IsNullOrWhiteSpace(_assistantRaw))
+        // task.status(COMPLETED) and task.completed both land here; commit the
+        // answer to the copy transcript only once per turn.
+        if (!_assistantCommitted && !string.IsNullOrWhiteSpace(_assistantRaw))
+        {
             _transcript.Add("DAVINCHI PREDATOR · AGENT:\n" + _assistantRaw);
+            _assistantCommitted = true;
+        }
         UpdateWorkspaceHint();
+        if (wasStreaming) SetStatus("Готово.");
     }
 
     private void SetTaskStatus(string status)

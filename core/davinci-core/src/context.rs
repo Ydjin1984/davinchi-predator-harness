@@ -24,6 +24,7 @@ pub fn estimate_tokens(text: &str) -> usize {
     }
     let mut cyrillic = 0usize;
     let mut other = 0usize;
+    let mut symbols = 0usize;
     let mut words = 0usize;
     let mut in_word = false;
     for ch in text.chars() {
@@ -39,9 +40,15 @@ pub fn estimate_tokens(text: &str) -> usize {
             }
         } else {
             in_word = false;
+            // Digits and punctuation are not free: JSON, code and logs are
+            // mostly symbols, and a tokenizer spends ~1 token per 2-3 of them.
+            if !ch.is_whitespace() {
+                symbols += 1;
+            }
         }
     }
-    let char_estimate = (cyrillic as f64 / 2.7) + (other as f64 / 4.0);
+    let char_estimate =
+        (cyrillic as f64 / 2.7) + (other as f64 / 4.0) + (symbols as f64 / 2.5);
     let word_estimate = words as f64 * 1.35;
     ((char_estimate + word_estimate) / 2.0).ceil().max(1.0) as usize + 4
 }
@@ -250,6 +257,14 @@ mod tests {
     fn russian_estimate_is_reasonable() {
         let t = estimate_tokens("Привет, это тест оценки токенов для русского текста.");
         assert!(t > 8 && t < 40, "got {t}");
+    }
+
+    #[test]
+    fn estimate_counts_code_and_digits() {
+        // JSON/code is mostly punctuation and digits; they are not free tokens.
+        let payload = "{\"a\":1,\"b\":[1,2,3,4,5],\"c\":\"0011223344556677\"}".repeat(50);
+        let t = estimate_tokens(&payload);
+        assert!(t > 500, "symbol-heavy payload under-estimated: {t}");
     }
 
     #[test]

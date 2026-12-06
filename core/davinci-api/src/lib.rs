@@ -1,6 +1,6 @@
 //! Local HTTP API for the DaVinchi Predator Harness runtime. Binds to loopback only.
 
-use axum::extract::{Multipart, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
@@ -52,6 +52,12 @@ impl From<HarnessError> for ApiError {
             HarnessError::PermissionDenied(_) => StatusCode::FORBIDDEN,
             HarnessError::InvalidInput(_) => StatusCode::BAD_REQUEST,
             HarnessError::ApprovalRequired(_) => StatusCode::CONFLICT,
+            // Upstream failures are not "our" 500: the client should be able
+            // to tell a bad provider/MCP endpoint from a runtime crash.
+            HarnessError::Provider(msg) if msg.contains("unknown provider") => StatusCode::NOT_FOUND,
+            HarnessError::Provider(_) | HarnessError::Mcp(_) | HarnessError::Network(_) => {
+                StatusCode::BAD_GATEWAY
+            }
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         ApiError(status, e.to_string())
@@ -97,7 +103,12 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
         .route("/api/sessions/{id}", get(get_session).delete(delete_session))
         .route("/api/sessions/{id}/messages", get(session_messages))
         .route("/api/sessions/{id}/events", get(session_events))
-        .route("/api/sessions/{id}/attachments", post(upload_attachments))
+        .route(
+            "/api/sessions/{id}/attachments",
+            // axum's default body limit is 2 MiB; attachments are advertised as
+            // up to 64 MiB each (10 per message), so raise it for this route only.
+            post(upload_attachments).layer(DefaultBodyLimit::max(80 * 1024 * 1024)),
+        )
         .route("/api/skills", get(list_skills))
         .route("/api/chat", post(chat))
         .route("/api/structured", post(structured))
@@ -135,7 +146,12 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
         .route("/api/voice/status", get(voice_status))
         .route("/api/voice/start", post(voice_start))
         .route("/api/voice/stop", post(voice_stop))
-        .route("/api/voice/transcribe", post(voice_transcribe))
+        .route(
+            "/api/voice/transcribe",
+            // A WAV recording easily exceeds 2 MiB; the default limit would
+            // reject anything longer than ~11 seconds of 44.1 kHz mono audio.
+            post(voice_transcribe).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/api/voice/speak", post(voice_speak))
         .layer(middleware::from_fn(request_log))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth))
@@ -145,7 +161,7 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(%addr, "DaVinchi Predator Harness API listening on loopback");
     println!("DaVinchi Predator Harness API: http://{addr}");
-    println!("API token: {}", cfg.api.token);
+    println!("API token: configured (see config.json)");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -262,6 +278,10 @@ async fn state_view(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
 async fn get_config(State(state): State<AppState>) -> Json<Value> {
     let cfg = state.runtime.app_config();
     let mut v = serde_json::to_value(&cfg).unwrap_or(Value::Null);
+    // The master API token must never travel to clients or UI dumps.
+    if let Some(api) = v.get_mut("api").and_then(|a| a.as_object_mut()) {
+        api.remove("token");
+    }
     if let Some(providers) = v.get_mut("providers").and_then(|p| p.as_array_mut()) {
         for p in providers {
             if let Some(obj) = p.as_object_mut() {
@@ -278,7 +298,21 @@ async fn get_config(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn put_config(State(state): State<AppState>, Json(mut cfg): Json<AppConfig>) -> Result<Json<Value>, ApiError> {
+    // GET /api/config never exposes the master token, so a read-modify-write
+    // client omits it. Capture that BEFORE normalize(), which would otherwise
+    // generate a fresh random token and lock every client out.
+    let token_was_missing = cfg.api.token.trim().is_empty();
     cfg.normalize();
+    let previous = state.runtime.app_config();
+    if token_was_missing {
+        cfg.api.token = previous.api.token.clone();
+    }
+    if cfg.api.port == 0 {
+        cfg.api.port = previous.api.port;
+    }
+    if cfg.api.host.trim().is_empty() {
+        cfg.api.host = previous.api.host.clone();
+    }
     state.runtime.config.update(|c| *c = cfg.clone())?;
     state.runtime.reload().await?;
     Ok(Json(json!({"ok": true, "config": cfg})))
@@ -435,6 +469,24 @@ async fn get_session(State(state): State<AppState>, Path(id): Path<String>) -> R
 }
 
 async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    // The id is percent-decoded by the router, so "%2F" would otherwise let a
+    // caller point the attachment cleanup (remove_dir_all) anywhere on disk.
+    if id.is_empty()
+        || id.len() > 128
+        || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid session id".into()));
+    }
+    if state.runtime.store.get_session(&id)?.is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("session not found: {id}")));
+    }
+    // Stop background work first: a running task would recreate rows for the
+    // deleted session on its next save.
+    for task in state.runtime.store.list_tasks(1000)? {
+        if task.session_id == id && !task.status.is_terminal() {
+            state.runtime.cancel_task(&task.id);
+        }
+    }
     state.runtime.store.delete_session(&id)?;
     let attachments = PathBuf::from(&state.runtime.app_config().workspace_root)
         .join(".davinci")
@@ -450,7 +502,7 @@ async fn session_messages(State(state): State<AppState>, Path(id): Path<String>)
 
 /// Persisted runtime events of a session, used to rebuild the GUI action feed.
 async fn session_events(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<EventsQuery>) -> Result<Json<Value>, ApiError> {
-    let events = events_json(&state.runtime.store.list_session_events(&id, q.limit.unwrap_or(4000))?);
+    let events = events_json(&state.runtime.store.list_session_events(&id, q.limit.unwrap_or(4000).min(10_000))?);
     Ok(Json(json!({"events": events})))
 }
 
@@ -572,6 +624,13 @@ async fn chat(State(state): State<AppState>, Json(body): Json<ChatBody>) -> Resu
     if body.message.trim().is_empty() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "message is empty".into()));
     }
+    // An unknown agent used to fall back to the orchestrator silently, which
+    // runs the request with wider tools than the caller asked for.
+    if let Some(id) = &body.agent_id {
+        if state.runtime.app_config().agent(id).is_none() {
+            return Err(ApiError(StatusCode::NOT_FOUND, format!("agent not found: {id}")));
+        }
+    }
     let agent = body.agent_id.unwrap_or_else(|| "orchestrator".into());
     let task = state.runtime.start_task(body.session_id, &agent, &body.message).await?;
     Ok(Json(json!({"task": task})))
@@ -607,6 +666,10 @@ async fn get_task(State(state): State<AppState>, Path(id): Path<String>) -> Resu
 }
 
 async fn cancel_task(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    if state.runtime.store.get_task(&id)?.is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("task not found: {id}")));
+    }
+    // A finished task is not an error: cancel is idempotent for known ids.
     let found = state.runtime.cancel_task(&id);
     Ok(Json(json!({"ok": true, "running_control_found": found})))
 }
@@ -630,7 +693,11 @@ struct EventsQuery {
 }
 
 async fn task_events(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<EventsQuery>) -> Result<Json<Value>, ApiError> {
-    let events = events_json(&state.runtime.store.list_events(&id, q.after.unwrap_or(0), q.limit.unwrap_or(2000))?);
+    let events = events_json(&state.runtime.store.list_events(
+        &id,
+        q.after.unwrap_or(0),
+        q.limit.unwrap_or(2000).min(10_000),
+    )?);
     Ok(Json(json!(events)))
 }
 
@@ -748,6 +815,12 @@ struct SecretBody {
 }
 
 async fn set_provider_secret(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<SecretBody>) -> Result<Json<Value>, ApiError> {
+    if state.runtime.app_config().provider(&id).is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("provider not found: {id}")));
+    }
+    if body.value.trim().is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "secret value is empty".into()));
+    }
     let key = format!("{id}_api_key");
     state.vault.set(&key, &body.value)?;
     state.runtime.config.update(|c| {

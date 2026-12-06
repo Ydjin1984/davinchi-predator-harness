@@ -222,11 +222,58 @@ pub fn normalize_path(path: &Path) -> PathBuf {
 }
 
 pub fn is_inside_roots(path: &Path, roots: &[String]) -> bool {
-    let p = normalize_path(path);
+    let p = resolve_real(path);
     roots.iter().any(|r| {
-        let root = normalize_path(Path::new(r));
-        p == root || p.starts_with(&root)
+        let root = resolve_real(Path::new(r));
+        path_starts_with(&p, &root)
     })
+}
+
+/// Canonicalize the longest existing prefix of a path and re-append the rest.
+/// Symlinks and NTFS junctions inside an allowed root must resolve to their
+/// real target, otherwise a link created in the workspace grants access to the
+/// whole disk.
+fn resolve_real(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&current) {
+            let mut out = real;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = current.file_name().map(|n| n.to_os_string()) else {
+            break;
+        };
+        tail.push(name);
+        if !current.pop() {
+            break;
+        }
+    }
+    normalize_path(path)
+}
+
+fn component_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+/// Component-wise prefix check that honours Windows case-insensitivity.
+/// Equality counts as inside.
+fn path_starts_with(path: &Path, root: &Path) -> bool {
+    let mut p = path.components();
+    for rc in root.components() {
+        match p.next() {
+            Some(pc) if component_eq(pc.as_os_str(), rc.as_os_str()) => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 pub fn extract_host(url: &str) -> Option<String> {
@@ -255,6 +302,50 @@ mod tests {
         let m = manager();
         let c = m.check("fs_read", ToolPermission::ReadOnly, &json!({"path":"C:\\work\\..\\Windows\\win.ini"})).await.unwrap();
         assert_eq!(c.decision, Decision::Deny);
+    }
+
+    #[tokio::test]
+    async fn windows_paths_are_case_insensitive() {
+        let m = manager();
+        let c = m
+            .check("fs_read", ToolPermission::ReadOnly, &json!({"path":"c:\\WORK\\a.txt"}))
+            .await
+            .unwrap();
+        assert_ne!(c.decision, Decision::Deny, "case-only difference must not deny");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_inside_root_cannot_escape() {
+        // A junction is created without admin rights and is the realistic way
+        // to slip out of the sandbox on Windows.
+        let base = std::env::temp_dir().join(format!("davinci-root-{}", crate::model::new_id()));
+        let outside = std::env::temp_dir().join(format!("davinci-out-{}", crate::model::new_id()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = base.join("jump");
+        let created = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                link.to_str().unwrap(),
+                outside.to_str().unwrap(),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if created {
+            let inside_root = vec![base.to_string_lossy().to_string()];
+            assert!(
+                !is_inside_roots(&link.join("win.ini"), &inside_root),
+                "junction must resolve to its real target"
+            );
+            assert!(is_inside_roots(&base.join("ok.txt"), &inside_root));
+            let _ = std::fs::remove_dir(&link);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[tokio::test]
