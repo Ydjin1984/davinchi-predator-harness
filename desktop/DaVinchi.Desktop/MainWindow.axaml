@@ -398,8 +398,8 @@
 
           <StackPanel Grid.Row="4" Spacing="6" Margin="0,10,0,0">
             <Grid ColumnDefinitions="*,*,*" ColumnSpacing="6">
-              <Button Grid.Column="0" Content="Пауза" Click="OnPauseClick" />
-              <Button Grid.Column="1" x:Name="ResumeButton" Content="Продолжить" Click="OnResumeClick" />
+              <Button Grid.Column="0" x:Name="PauseButton" Content="Пауза" IsEnabled="False" Click="OnPauseClick" />
+              <Button Grid.Column="1" x:Name="ResumeButton" Content="Продолжить" IsEnabled="False" Click="OnResumeClick" />
               <Button Grid.Column="2" Content="Стоп" Classes="accent" Click="OnStopClick" />
             </Grid>
             <TextBlock x:Name="AgentStateText" Text="Оркестратор: ожидание" FontSize="10" Classes="muted" />

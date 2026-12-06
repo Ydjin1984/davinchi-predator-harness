@@ -376,6 +376,10 @@ pub struct ApprovalRequest {
     pub id: String,
     pub task_id: String,
     pub tool: String,
+    /// Original assistant tool_call id, so the approved result is paired with
+    /// the call that requested it instead of a synthetic approval id.
+    #[serde(default)]
+    pub call_id: Option<String>,
     pub arguments: Value,
     pub reason: String,
     pub status: ApprovalStatus,

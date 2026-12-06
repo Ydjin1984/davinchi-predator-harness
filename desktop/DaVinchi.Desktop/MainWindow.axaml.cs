@@ -27,6 +27,7 @@ public partial class MainWindow : Window
     private readonly CancellationTokenSource _cts = new();
     private string? _sessionId;
     private string? _taskId;
+    private string _taskStatus = "IDLE";
     private string? _approvalId;
     private SelectableTextBlock? _assistantText;
     private Border? _assistantBubble;
@@ -577,7 +578,8 @@ public partial class MainWindow : Window
 
     private void SetTaskStatus(string status)
     {
-        TaskStatusText.Text = status;
+        _taskStatus = status;
+        TaskStatusText.Text = StatusLabel(status);
         TaskStatusText.Foreground = status switch
         {
             "COMPLETED" => Brush.Parse("#34D399"),
@@ -586,15 +588,27 @@ public partial class MainWindow : Window
             "BLOCKED" or "FAILED" or "CANCELLED" => Brush.Parse("#F87171"),
             _ => Brush.Parse("#8D97AA")
         };
-        TopTaskText.Text = status == "IDLE" ? "" : "статус: " + status;
-        if (status is "COMPLETED" or "FAILED" or "BLOCKED" or "CANCELLED") FinishStreaming();
+        TopTaskText.Text = status == "IDLE" ? "" : "статус: " + StatusLabel(status);
+        var running = status is "RUNNING" or "PLANNING" or "VERIFYING";
+        PauseButton.IsEnabled = running;
+        ResumeButton.IsEnabled = status == "PAUSED";
+        StopButton.IsEnabled = running || status is "PAUSED" or "WAITING_APPROVAL";
+        if (status is "COMPLETED" or "FAILED" or "BLOCKED" or "CANCELLED")
+        {
+            ApprovalPanel.IsVisible = false;
+            _approvalId = null;
+            FinishStreaming();
+        }
     }
 
     private void UpdateTaskHeader(JsonElement task)
     {
         TaskGoalText.Text = S(task, "goal", TaskGoalText.Text ?? "");
         var status = S(task, "status");
-        if (!string.IsNullOrEmpty(status)) SetTaskStatus(status);
+        if (!string.IsNullOrEmpty(status)
+            && !(status == "CREATED"
+                 && (_taskStatus == "PLANNING" || _taskStatus == "RUNNING" || _taskStatus == "VERIFYING")))
+            SetTaskStatus(status);
         if (task.TryGetProperty("plan", out var plan)) RenderPlan(plan);
         if (task.TryGetProperty("input_tokens", out var it) && task.TryGetProperty("output_tokens", out var ot))
             MetricTotals.Text = $"{it.GetInt64()} / {ot.GetInt64()}";
@@ -686,24 +700,51 @@ public partial class MainWindow : Window
     private async Task StopTaskAsync()
     {
         if (_api == null || _taskId == null) return;
-        try { await _api.PostAsync($"/api/tasks/{_taskId}/cancel", new { }); SetStatus("Запрошена остановка задачи."); }
-        catch (Exception ex) { SetStatus("Остановка: " + ex.Message); }
+        if (_taskStatus is "COMPLETED" or "FAILED" or "BLOCKED" or "CANCELLED" or "IDLE") return;
+        try
+        {
+            DebugLog.Write("INFO", $"Stop task: {_taskId} status={_taskStatus}");
+            await _api.PostAsync($"/api/tasks/{_taskId}/cancel", new { });
+            SetStatus("Запрошена остановка задачи.");
+        }
+        catch (Exception ex) { DebugLog.Write("ERROR", "Stop failed", ex); SetStatus("Остановка: " + ex.Message); }
     }
 
     private void OnPauseClick(object? sender, RoutedEventArgs e) => _ = PauseAsync();
     private async Task PauseAsync()
     {
         if (_api == null || _taskId == null) return;
-        try { await _api.PostAsync($"/api/tasks/{_taskId}/pause", new { }); SetStatus("Задача поставлена на паузу."); }
-        catch (Exception ex) { SetStatus("Пауза: " + ex.Message); }
+        if (_taskStatus is not ("RUNNING" or "PLANNING" or "VERIFYING"))
+        {
+            SetStatus("Пауза доступна только для выполняющейся задачи.");
+            return;
+        }
+        try
+        {
+            DebugLog.Write("INFO", $"Pause task: {_taskId} status={_taskStatus}");
+            await _api.PostAsync($"/api/tasks/{_taskId}/pause", new { });
+            SetStatus("Задача поставлена на паузу.");
+        }
+        catch (Exception ex) { DebugLog.Write("ERROR", "Pause failed", ex); SetStatus("Пауза: " + ex.Message); }
     }
 
     private void OnResumeClick(object? sender, RoutedEventArgs e) => _ = ResumeAsync();
     private async Task ResumeAsync()
     {
         if (_api == null || _taskId == null) return;
-        try { await _api.PostAsync($"/api/tasks/{_taskId}/resume", new { }); SetStatus("Задача продолжена."); SetTaskStatus("RUNNING"); }
-        catch (Exception ex) { SetStatus("Продолжение: " + ex.Message); }
+        if (_taskStatus != "PAUSED")
+        {
+            SetStatus("Продолжить можно только приостановленную задачу.");
+            return;
+        }
+        try
+        {
+            DebugLog.Write("INFO", $"Resume task: {_taskId} status={_taskStatus}");
+            await _api.PostAsync($"/api/tasks/{_taskId}/resume", new { });
+            SetStatus("Задача продолжена.");
+            SetTaskStatus("RUNNING");
+        }
+        catch (Exception ex) { DebugLog.Write("ERROR", "Resume failed", ex); SetStatus("Продолжение: " + ex.Message); }
     }
 
     private void ShowChat()
@@ -840,7 +881,7 @@ public partial class MainWindow : Window
                     Children =
                     {
                         new TextBlock { Text = S(t, "goal"), FontSize = 12, TextWrapping = TextWrapping.Wrap, MaxHeight = 40, TextTrimming = TextTrimming.CharacterEllipsis },
-                        new TextBlock { Text = S(t, "status") + " · " + S(t, "agent_id"), FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
+                        new TextBlock { Text = StatusLabel(S(t, "status")) + " · " + AgentLabel(S(t, "agent_id"), S(t, "agent_id")), FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
                     }
                 }
             });
@@ -859,7 +900,10 @@ public partial class MainWindow : Window
             if (detail.TryGetProperty("task", out var task))
             {
                 TaskDetailText.Text = JsonSerializer.Serialize(task, DisplayJson);
-                UpdateTaskHeader(task);
+                TaskListHint.Text = $"{_tasks.Count} задач · выбрана: {StatusLabel(S(task, "status"))}";
+                // The task list is also a history browser: selecting an old task
+                // must not overwrite the live execution panel of the current one.
+                if (id == _taskId) UpdateTaskHeader(task);
             }
         }
         catch (Exception ex) { TaskDetailText.Text = ex.Message; }
@@ -1102,6 +1146,7 @@ public partial class MainWindow : Window
         foreach (var a in arr.EnumerateArray())
         {
             var id = S(a, "id");
+            var agentName = AgentLabel(id, S(a, "name"));
             AgentList.Items.Add(new ListBoxItem
             {
                 Content = new StackPanel
@@ -1109,12 +1154,12 @@ public partial class MainWindow : Window
                     Spacing = 3,
                     Children =
                     {
-                        new TextBlock { Text = $"{S(a, "name")}  ({S(a, "role")})", FontSize = 12, FontWeight = FontWeight.SemiBold },
-                        new TextBlock { Text = $"model: {S(a, "model")}  ·  provider: {S(a, "provider_id")}  ·  активных: {S(a, "active_tasks")}", FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
+                        new TextBlock { Text = $"{agentName}  ({RoleLabel(S(a, "role"))})", FontSize = 12, FontWeight = FontWeight.SemiBold },
+                        new TextBlock { Text = $"модель: {S(a, "model")}  ·  провайдер: {S(a, "provider_id")}  ·  активных: {S(a, "active_tasks")}", FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
                     }
                 }
             });
-            AgentCombo.Items.Add(new ComboBoxItem { Content = S(a, "name"), Tag = id });
+            AgentCombo.Items.Add(new ComboBoxItem { Content = agentName, Tag = id });
         }
         SelectComboByTag(AgentCombo, "orchestrator");
         UpdateModelBadge();
@@ -1125,10 +1170,7 @@ public partial class MainWindow : Window
     private void UpdateModelBadge()
     {
         if (AgentCombo.SelectedItem is ComboBoxItem c && c.Tag is string id)
-        {
-            var agent = _api == null ? null : (object?)null;
-            ModelBadge.Text = id;
-        }
+            ModelBadge.Text = AgentLabel(id, id);
     }
 
     // ---------------- providers ----------------
@@ -1174,21 +1216,42 @@ public partial class MainWindow : Window
     private async void OnProviderSaveClick(object? sender, RoutedEventArgs e)
     {
         if (_api == null || ProviderList.SelectedItem is not ListBoxItem item || item.Tag is not string id) return;
-        var p = _providers.FirstOrDefault(x => S(x, "id") == id);
-        if (p.ValueKind != JsonValueKind.Object) return;
         try
         {
-            var node = JsonNode.Parse(p.GetRawText())!.AsObject();
+            // /api/providers returns a short list DTO, while PUT expects the full
+            // ProviderConfig (temperature, top_p, retries, ...). Merge into the
+            // full config instead of sending the truncated list object.
+            var full = await _api.GetAsync("/api/config");
+            if (!full.TryGetProperty("providers", out var providers)
+                || providers.ValueKind != JsonValueKind.Array)
+                throw new InvalidOperationException("В конфиге нет списка провайдеров.");
+
+            JsonElement selected = default;
+            foreach (var provider in providers.EnumerateArray())
+            {
+                if (S(provider, "id") == id) { selected = provider; break; }
+            }
+            if (selected.ValueKind != JsonValueKind.Object)
+                throw new InvalidOperationException($"Провайдер {id} не найден в конфиге.");
+
+            var node = JsonNode.Parse(selected.GetRawText())?.AsObject()
+                       ?? throw new InvalidOperationException("Не удалось прочитать конфиг провайдера.");
             node["base_url"] = ProviderBaseUrlBox.Text ?? "";
             node["model"] = ProviderModelBox.Text ?? "";
             if (int.TryParse(ProviderContextBox.Text, out var cw)) node["context_window"] = cw;
+
             await _api.PutAsync($"/api/providers/{id}", node);
             if (!string.IsNullOrWhiteSpace(ProviderKeyBox.Text))
                 await _api.PostAsync($"/api/providers/{id}/secret", new { value = ProviderKeyBox.Text });
             ProviderHint.Text = "Сохранено. Провайдер перезагружен.";
+            DebugLog.Write("INFO", $"Provider saved: {id}");
             await LoadProvidersAsync();
         }
-        catch (Exception ex) { ProviderHint.Text = ex.Message; }
+        catch (Exception ex)
+        {
+            DebugLog.Write("ERROR", "Provider save failed", ex);
+            ProviderHint.Text = ex.Message;
+        }
     }
 
     private async void OnProviderTestClick(object? sender, RoutedEventArgs e)
@@ -1521,6 +1584,46 @@ public partial class MainWindow : Window
     private void SetStatus(string text) => StatusText.Text = text;
     private void ScrollToEnd() => MessagesScroll.ScrollToEnd();
     private void ScrollTaskPanel() { }
+
+    private static string StatusLabel(string status) => status switch
+    {
+        "COMPLETED" => "ЗАВЕРШЕНА",
+        "CREATED" => "СОЗДАНА",
+        "RUNNING" => "ВЫПОЛНЯЕТСЯ",
+        "PLANNING" => "ПЛАНИРОВАНИЕ",
+        "VERIFYING" => "ПРОВЕРКА",
+        "PAUSED" => "ПАУЗА",
+        "WAITING_APPROVAL" => "ЖДЁТ ПОДТВЕРЖДЕНИЯ",
+        "FAILED" => "ОШИБКА",
+        "BLOCKED" => "ЗАБЛОКИРОВАНА",
+        "CANCELLED" => "ОТМЕНЕНА",
+        "IDLE" => "ОЖИДАНИЕ",
+        _ => status
+    };
+
+    private static string AgentLabel(string id, string fallback) => id switch
+    {
+        "orchestrator" => "Оркестратор",
+        "planner" => "Планировщик",
+        "developer" => "Разработчик",
+        "researcher" => "Исследователь",
+        "reviewer" => "Проверяющий",
+        "memory" => "Агент памяти",
+        "worker" => "Исполнитель",
+        _ => fallback
+    };
+
+    private static string RoleLabel(string role) => role switch
+    {
+        "orchestrator" => "оркестратор",
+        "planner" => "планировщик",
+        "developer" => "разработчик",
+        "researcher" => "исследователь",
+        "reviewer" => "проверяющий",
+        "memory" => "память",
+        "worker" => "исполнитель",
+        _ => role
+    };
 
     private static double Num(JsonElement e, string prop)
     {

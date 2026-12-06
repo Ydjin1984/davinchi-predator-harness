@@ -147,7 +147,7 @@ TaskList.SelectedIndex
 
 Проблемы:
 
-- **P0. Approval ломает tool-call.** При `Decision::Ask` сохраняется approval без исходного `call.id`; после одобрения создаётся `ToolCall { id: "approved_<approval_id>" }`. В истории уже лежит assistant-сообщение с исходным `call_1`, а результат инструмента получает другой id. Стандартные OpenAI/Anthropic отвергают такую историю; модель не видит результат.
+- **Исправлено: Approval сохраняет исходный `call.id`.** `ApprovalRequest.call_id` хранится в БД (с миграцией), после одобрения результат получает исходный id. Для остальных tool-call батча записываются результаты (выполненные) или явные synthetic-ошибки, поэтому история не содержит `tool_calls` без `tool_result`.
 - **P0. Потеря результатов батча.** Если модель вернула несколько tool calls и один требует approval, `handle_tool_calls` возвращает `Waiting` до записи результатов уже выполненных вызовов. Побочные эффекты произошли, но модель о них не узнает; после resume остальные вызовы не выполняются.
 - **P1. Отмена WaitingApproval невозможна.** `run_loop` выходит, `execute_task` удаляет control; `cancel_task` не находит control и не меняет статус. Кнопка «Стоп» на экране approval не работает.
 - **P1. Восстановление после рестарта.** `recover` пропускает `WaitingApproval`. Если approval был resolved, но задача не успела возобновиться, она навсегда остаётся в `WAITING_APPROVAL`.
@@ -201,7 +201,7 @@ TaskList.SelectedIndex
 ### 3.8 GUI
 
 - `SelectionChanged` bubbling — исправлено; это был корень зависания.
-- `OnProviderSaveClick` отправляет неполный объект провайдера: `/api/providers` возвращает только id/name/kind/base_url/model/context_window/max_output_tokens/stream/tool_calling, а `PUT /api/providers/{id}` ждёт полный `ProviderConfig` с `temperature`, `top_p`, `timeout_secs`, `max_retries`, `retry_base_ms`. Сохранение провайдера из GUI стабильно получает 422; ключ тоже не сохраняется, потому что PUT идёт первым.
+- **Исправлено: сохранение провайдера из GUI.** Неполный list-DTO больше не отправляется в `PUT`; GUI берёт полный `ProviderConfig` из `/api/config` и меняет только base_url/model/context.
 - `HandleEvent` фильтрует события по `_taskId`; при `_taskId == null` пропускает события всех задач, а при установленном родительском id **скрывает approval дочерней задачи**.
 - Один `_approvalId` на всё окно: второе approval перезаписывает первое.
 - `OnNewChatClick` во время streaming не сбрасывает `_streaming` и `_taskId`; новые события могут попасть в пустой чат.
@@ -303,11 +303,11 @@ TaskList.SelectedIndex
 | REV-01 | P0 | GUI | `MainWindow.axaml.cs:709` | Рекурсия routed `SelectionChanged` → зависание и 4 ГБ | исправлено |
 | REV-02 | P0 | GUI | `MainWindow.axaml.cs:307`, `:48` | `Take().ToString()` и `\u`-экранирование | исправлено |
 | REV-03 | P0 | Windows | `windows/mod.rs:205`, `voice.rs:244` | PowerShell command injection через JSON-конкатенацию | открыто |
-| REV-04 | P0 | Runtime | `agent_runtime.rs:932`, `:598` | Approval меняет tool_call_id и теряет результаты батча | открыто |
+| REV-04 | P0 | Runtime | `agent_runtime.rs:932`, `:598` | Approval меняет tool_call_id и теряет результаты батча | исправлено |
 | REV-05 | P0 | Storage | `store.rs:266`, `agent_runtime.rs:371` | `list_messages` возвращает первые 500, не последние | открыто |
-| REV-06 | P0 | GUI/API | `MainWindow.axaml.cs:1081` | Сохранение провайдера из GUI всегда 422 | открыто |
+| REV-06 | P0 | GUI/API | `MainWindow.axaml.cs:1081` | Сохранение провайдера из GUI всегда 422 | исправлено |
 | REV-07 | P0 | Runtime | `agent_runtime.rs:102` | `max_parallel_tasks` не ограничивает пользовательские задачи | открыто |
-| REV-08 | P1 | Runtime | `agent_runtime.rs:253`, `:872` | Нельзя отменить/поставить на паузу задачу в WaitingApproval | открыто |
+| REV-08 | P1 | Runtime | `agent_runtime.rs:253`, `:872` | Нельзя отменить задачу в WaitingApproval/Paused | исправлено для cancel |
 | REV-09 | P1 | Runtime | `agent_runtime.rs:112` | Recovery пропускает WaitingApproval; resolved approval может зависнуть | открыто |
 | REV-10 | P1 | GUI/Runtime | `MainWindow.axaml.cs:208` | Approval дочерней задачи скрыт фильтром; один слот на все approvals | открыто |
 | REV-11 | P1 | Tools | `tools/mod.rs:99` | MCP-инструменты доступны всем агентам в обход `allowed_tools` | открыто |

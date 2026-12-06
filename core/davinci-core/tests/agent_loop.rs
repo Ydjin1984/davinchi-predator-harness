@@ -137,6 +137,16 @@ async fn write_requires_approval_and_resumes() {
     assert_eq!(done.status, TaskStatus::Completed, "task: {:?}", done);
     let file = dir.path().join("workspace").join("test.txt");
     assert_eq!(std::fs::read_to_string(file).unwrap(), "hello from test");
+    let messages = rt.store.messages_for_task(&waiting.id).unwrap();
+    let tool = messages
+        .iter()
+        .find(|m| m.role == davinci_core::model::Role::Tool)
+        .expect("tool result must exist");
+    assert_eq!(
+        tool.tool_call_id.as_deref(),
+        Some("call_1"),
+        "approved result must keep the original tool_call id"
+    );
 }
 
 #[tokio::test]

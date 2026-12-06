@@ -355,6 +355,17 @@ impl Runtime {
                     continue;
                 }
                 let outcome = self.verify_and_finish(task, &agent, &turn.text, known_tool_calls > 0).await?;
+                if control.cancel.is_cancelled() {
+                    self.mark_cancelled(task).await?;
+                    return Ok(());
+                }
+                if control.paused.load(Ordering::Relaxed) {
+                    task.status = TaskStatus::Paused;
+                    task.updated_at = now();
+                    self.store.save_task(task)?;
+                    self.emit("task.status", Some(task.id.clone()), Some(task.session_id.clone()), json!({"status":"PAUSED"}));
+                    return Ok(());
+                }
                 match outcome {
                     LoopOutcome::Finished => return Ok(()),
                     LoopOutcome::Waiting => return Ok(()),
@@ -629,7 +640,27 @@ impl Runtime {
                     }
                     outputs[i] = Some(out);
                 }
-                ToolExec::Waiting => return Ok(LoopOutcome::Waiting),
+                ToolExec::Waiting => {
+                    // Persist results for calls that already ran and close the
+                    // history for calls that cannot run while one call waits
+                    // for approval. Otherwise the assistant message contains
+                    // tool_calls without matching tool results, which providers
+                    // reject (and the model loses the completed work).
+                    for (j, other) in calls.iter().enumerate() {
+                        if j == i {
+                            continue;
+                        }
+                        let out = outputs[j].take().unwrap_or_else(|| {
+                            ToolOutput::err(
+                                "Не выполнен: другой инструмент в этом ходе ожидает подтверждения.",
+                            )
+                        });
+                        self.record_tool_result(task, other, &out).await?;
+                    }
+                    task.updated_at = now();
+                    self.store.save_task(task)?;
+                    return Ok(LoopOutcome::Waiting);
+                }
                 ToolExec::Blocked(reason) => {
                     self.block(task, &reason).await?;
                     return Ok(LoopOutcome::Finished);
@@ -702,6 +733,7 @@ impl Runtime {
                     id: new_id(),
                     task_id: task.id.clone(),
                     tool: call.name.clone(),
+                    call_id: Some(call.id.clone()),
                     arguments: call.arguments.clone(),
                     reason: if check.reason.is_empty() { "требуется подтверждение пользователя".into() } else { check.reason },
                     status: ApprovalStatus::Pending,
@@ -933,9 +965,37 @@ impl Runtime {
         let mut stack = vec![task_id.to_string()];
         let tasks = self.store.list_tasks(1000).unwrap_or_default();
         while let Some(id) = stack.pop() {
-            if let Some(c) = self.controls.lock().get(&id) {
-                c.cancel.cancel();
+            let has_control = {
+                let controls = self.controls.lock();
+                if let Some(c) = controls.get(&id) {
+                    c.cancel.cancel();
+                    true
+                } else {
+                    false
+                }
+            };
+            if has_control {
                 found = true;
+            } else if let Ok(Some(mut task)) = self.store.get_task(&id) {
+                // Paused and WaitingApproval tasks have no RunControl: the loop
+                // has already exited. Mark them cancelled and close the pending
+                // approval so the UI button cannot be a no-op.
+                if !task.status.is_terminal() {
+                    task.status = TaskStatus::Cancelled;
+                    task.updated_at = now();
+                    if let Some(approval_id) = task.approval_id.take() {
+                        let _ = self.store.resolve_approval(&approval_id, false, false);
+                    }
+                    let _ = self.store.save_task(&task);
+                    self.emit(
+                        "task.cancelled",
+                        Some(task.id.clone()),
+                        Some(task.session_id.clone()),
+                        json!({"reason": "cancelled by user"}),
+                    );
+                    tracing::info!(target: "agent", task_id = %task.id, "task cancelled outside the run loop");
+                    found = true;
+                }
             }
             for t in tasks.iter().filter(|t| t.parent_id.as_deref() == Some(id.as_str())) {
                 stack.push(t.id.clone());
@@ -988,7 +1048,11 @@ impl Runtime {
         task.status = TaskStatus::Running;
         task.updated_at = now();
         self.store.save_task(&task)?;
-        let call = ToolCall { id: format!("approved_{}", approval.id), name: approval.tool.clone(), arguments: approval.arguments.clone() };
+        let call_id = approval
+            .call_id
+            .clone()
+            .unwrap_or_else(|| format!("approved_{}", approval.id));
+        let call = ToolCall { id: call_id, name: approval.tool.clone(), arguments: approval.arguments.clone() };
         self.spawn_task(task.clone(), Some(PendingTool { call, approved }))?;
         self.emit("approval.resolved", Some(task.id.clone()), Some(task.session_id.clone()), json!({"approval_id": approval_id, "approved": approved }));
         tracing::info!(

@@ -120,6 +120,7 @@ impl Store {
                 id TEXT PRIMARY KEY,
                 task_id TEXT NOT NULL,
                 tool TEXT NOT NULL,
+                call_id TEXT,
                 arguments TEXT NOT NULL,
                 reason TEXT NOT NULL,
                 status TEXT NOT NULL,
@@ -182,6 +183,9 @@ impl Store {
             );
             "#,
         )?;
+        // Lightweight migration for existing databases created before call_id
+        // was added; a duplicate-column error is expected and harmless.
+        let _ = conn.execute("ALTER TABLE approvals ADD COLUMN call_id TEXT", []);
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
 
@@ -478,10 +482,10 @@ impl Store {
     pub fn create_approval(&self, a: &ApprovalRequest) -> Result<()> {
         let c = self.conn.lock();
         c.execute(
-            "INSERT INTO approvals(id,task_id,tool,arguments,reason,status,created_at,resolved_at,remember)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO approvals(id,task_id,tool,call_id,arguments,reason,status,created_at,resolved_at,remember)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
-                a.id, a.task_id, a.tool, serde_json::to_string(&a.arguments)?, a.reason,
+                a.id, a.task_id, a.tool, a.call_id, serde_json::to_string(&a.arguments)?, a.reason,
                 approval_str(a.status), a.created_at.to_rfc3339(), a.resolved_at.map(|d| d.to_rfc3339()), a.remember as i32
             ],
         )?;
@@ -491,7 +495,7 @@ impl Store {
     pub fn get_approval(&self, id: &str) -> Result<Option<ApprovalRequest>> {
         let c = self.conn.lock();
         Ok(c.query_row(
-            "SELECT id,task_id,tool,arguments,reason,status,created_at,resolved_at,remember FROM approvals WHERE id=?1",
+            "SELECT id,task_id,tool,arguments,reason,status,created_at,resolved_at,remember,call_id FROM approvals WHERE id=?1",
             params![id],
             map_approval,
         )
@@ -515,7 +519,7 @@ impl Store {
     pub fn pending_approvals(&self) -> Result<Vec<ApprovalRequest>> {
         let c = self.conn.lock();
         let mut stmt = c.prepare(
-            "SELECT id,task_id,tool,arguments,reason,status,created_at,resolved_at,remember FROM approvals WHERE status='pending' ORDER BY created_at ASC",
+            "SELECT id,task_id,tool,arguments,reason,status,created_at,resolved_at,remember,call_id FROM approvals WHERE status='pending' ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], map_approval)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -880,6 +884,7 @@ fn map_approval(r: &Row<'_>) -> rusqlite::Result<ApprovalRequest> {
         id: r.get(0)?,
         task_id: r.get(1)?,
         tool: r.get(2)?,
+        call_id: r.get(9)?,
         arguments: serde_json::from_str(&args).unwrap_or(Value::Null),
         reason: r.get(4)?,
         status: parse_approval(&r.get::<_, String>(5)?),
@@ -932,6 +937,7 @@ mod tests {
         let s = Store::open_in_memory().unwrap();
         let a = ApprovalRequest {
             id: new_id(), task_id: "t".into(), tool: "shell_run".into(),
+            call_id: Some("call_1".into()),
             arguments: serde_json::json!({"command":"dir"}), reason: "test".into(),
             status: ApprovalStatus::Pending, created_at: now(), resolved_at: None, remember: false,
         };
