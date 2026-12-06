@@ -109,6 +109,7 @@ TaskList.SelectedIndex
 - перед командой выставляются `chcp 65001`, `[Console]::OutputEncoding` и `$OutputEncoding` в UTF-8;
 - `-OutputFormat Text` и `$ProgressPreference='SilentlyContinue'` убирают CLIXML-прогресс из stderr;
 - BOM срезается с stdout/stderr;
+- CLIXML-ошибки из stderr декодируются в читаемый текст (`Ошибка...`), а не показываются как XML;
 - то же самое сделано для `windows::run_powershell` (UI Automation, окна, screenshot);
 - добавлен regression-тест `tools::builtins::tests::shell_run_returns_utf8_cyrillic` для PowerShell и `cmd /c echo Привет`.
 
@@ -289,7 +290,7 @@ TaskList.SelectedIndex
 
 ### 4.8 Тесты и качество
 
-- 26 тестов (19 unit + 7 integration) проходят, но integration использует mock-провайдера, который не проверяет корректность tool_call_id и не воспроизводит реальные ошибки OpenAI/Anthropic.
+- 27 тестов (20 unit + 7 integration) проходят, но integration использует mock-провайдера, который не проверяет корректность tool_call_id и не воспроизводит реальные ошибки OpenAI/Anthropic.
 - Нет тестов на: API auth/маршруты, GUI, scheduler, symlink/junction, redirect allowlist, recovery, multi-tool approval, CLI cancel/resume.
 - `cancel_stops_task` допускает `Completed` — тест может пройти, даже если отмена не сработала.
 - `cargo clippy` — 19 предупреждений в core + 1 в api; `cargo fmt --check` не чистый; CI/rustfmt/clippy конфигурации нет.
@@ -326,7 +327,7 @@ TaskList.SelectedIndex
 | REV-25 | P2 | Scheduler | `scheduler.rs:100` | Дубли при зависании start_task; DST отключает daily | открыто |
 | REV-26 | P2 | GUI | `MainWindow.axaml.cs:930` | MCP-команда делится по пробелам; пути с пробелами ломаются | открыто |
 | REV-27 | P2 | Secrets | `secrets.rs:42` | Маска короткого секрета раскрывает 8 из 9 символов | открыто |
-| REV-28 | P2 | Tests/CI | `Cargo.toml`, `desktop` | Нет CI, fmt/clippy gates; 26 тестов без negative/API/GUI/recovery | открыто |
+| REV-28 | P2 | Tests/CI | `Cargo.toml`, `desktop` | Нет CI, fmt/clippy gates; 27 тестов без negative/API/GUI/recovery | открыто |
 | REV-29 | P3 | Docs | `README.md`, `TEST_REPORT.md` | Устаревшие числа/статус installer; документация отстаёт | открыто |
 | REV-30 | P1 | Tools | `builtins.rs`, `windows/mod.rs` | OEM/CLIXML вывод PowerShell превращал кириллицу в `U+FFFD` | исправлено |
 
@@ -375,7 +376,7 @@ TaskList.SelectedIndex
 - Streaming SSE и единый `StreamEvent` для провайдеров.
 - Approvals и audit как отдельные сущности.
 - MCP STDIO/HTTP/SSE с реальными тестами.
-- 26 автоматических тестов и рабочее GUI; сборка воспроизводится.
+- 27 автоматических тестов и рабочее GUI; сборка воспроизводится.
 
 ## 8. Ограничения ревью
 
@@ -396,4 +397,4 @@ dotnet build desktop/DaVinchi.Desktop/DaVinchi.Desktop.csproj -c Release
 & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' installer\DaVinchiDictator.iss
 ```
 
-Фактический прогон на этой машине: 26 тестов passed; `dotnet build` — 0 errors, 8 obsolete warnings; release-сборка и установщик собраны; GUI прошёл 20 быстрых переключений без зависания.
+Фактический прогон на этой машине: 27 тестов passed; `dotnet build` — 0 errors, 8 obsolete warnings; release-сборка и установщик собраны; GUI прошёл 20 быстрых переключений без зависания.

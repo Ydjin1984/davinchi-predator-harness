@@ -6,7 +6,7 @@
 
 ```mermaid
 flowchart TD
-    U["Unit: 19<br/>context, memory, permissions, store, voice, DPAPI, logging"] --> I["Integration: 7<br/>agent loop, approvals, cancel, delegate, MCP stdio/http"]
+    U["Unit: 20<br/>context, memory, permissions, store, voice, DPAPI, logging, shell"] --> I["Integration: 7<br/>agent loop, approvals, cancel, delegate, MCP stdio/http"]
     I --> M["Manual E2E: GUI + Kibborg 8091"]
     M --> V["Manual voice: русский WAV -> Whisper"]
     V --> R["Release build / smoke"]
@@ -18,7 +18,7 @@ flowchart TD
 
 ```text
 cargo test -p davinci-core --lib
-running 19 tests ... 19 passed; 0 failed
+running 20 tests ... 20 passed; 0 failed
 ```
 
 Покрыто:
@@ -35,7 +35,8 @@ running 19 tests ... 19 passed; 0 failed
 | `permissions::denies_network_by_default` | сетевая политика |
 | `permissions::auto_approve_skips_ask_but_keeps_hard_denials` | авто-подтверждение не отменяет жёсткие запреты |
 | `logging::redacts_nested_secrets` | redaction вложенных секретов в debug-логах |
-| `tools::builtins::shell_run_returns_utf8_cyrillic` | UTF-8 вывод PowerShell и cmd |
+| `tools::builtins::shell_run_returns_utf8_cyrillic` | UTF-8 вывод PowerShell и cmd, CLIXML-ошибки |
+| `tools::builtins::clixml_error_is_decoded` | декодирование CLIXML в текст |
 | `store::session_task_roundtrip` | сессии/задачи |
 | `store::memory_search_works` | FTS |
 | `store::approvals_roundtrip` | approvals |
@@ -132,7 +133,7 @@ CLI transcribe: 597 ms
 
 ## 8. Итог
 
-- 26 автоматических тестов: 19 unit + 7 integration, все pass.
+- 27 автоматических тестов: 20 unit + 7 integration, все pass.
 - Реальный локальный LLM, GUI, approvals, память, MCP, русский STT — проверены.
 - Release-сборка запускается и работает.
 - Продукт не объявляется полностью готовым по пунктам «installer/signing/полная локализация».

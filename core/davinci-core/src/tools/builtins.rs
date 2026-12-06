@@ -6,6 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+const PS_PREAMBLE: &str = "$ProgressPreference='SilentlyContinue'; $null = chcp 65001; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; ";
+
 pub fn all() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(PlanUpdate),
@@ -274,10 +276,7 @@ impl Tool for ShellRun {
         // Windows PowerShell otherwise writes redirected output in the active
         // OEM code page; Russian service names then become U+FFFD. Force UTF-8
         // and suppress CLIXML progress records on stderr.
-        let wrapped = format!(
-            "$ProgressPreference='SilentlyContinue'; $null = chcp 65001; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; {}",
-            command
-        );
+        let wrapped = format!("{PS_PREAMBLE}{command}");
         let encoded = {
             use base64::Engine;
             let utf16: Vec<u8> = wrapped.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
@@ -293,11 +292,18 @@ impl Tool for ShellRun {
         let pid = child.id();
         let out = tokio::time::timeout(Duration::from_secs(timeout), child.wait_with_output()).await;
         let (stdout, stderr, code) = match out {
-            Ok(Ok(o)) => (
-                String::from_utf8_lossy(&o.stdout).trim_start_matches('\u{feff}').to_string(),
-                String::from_utf8_lossy(&o.stderr).trim_start_matches('\u{feff}').to_string(),
-                o.status.code(),
-            ),
+            Ok(Ok(o)) => {
+                let stdout = clean_powershell_stream(
+                    String::from_utf8_lossy(&o.stdout).trim_start_matches('\u{feff}'),
+                );
+                let stderr = strip_powershell_prefix(
+                    &clean_powershell_stream(
+                        String::from_utf8_lossy(&o.stderr).trim_start_matches('\u{feff}'),
+                    ),
+                    command,
+                );
+                (stdout, stderr, o.status.code())
+            }
             Ok(Err(e)) => return Err(HarnessError::Tool(e.to_string())),
             Err(_) => {
                 if let Some(pid) = pid {
@@ -559,6 +565,52 @@ impl Tool for Delegate {
     }
 }
 
+/// Windows PowerShell serializes errors/progress on redirected stderr as
+/// CLIXML ("#< CLIXML ..."). Show a human-readable error instead of raw XML.
+fn clean_powershell_stream(raw: &str) -> String {
+    let raw = raw.replace(PS_PREAMBLE, "");
+    if !raw.contains("#< CLIXML") {
+        return raw;
+    }
+    let marker = "<S S=\"Error\">";
+    let mut errors = Vec::new();
+    let mut rest: &str = &raw;
+    while let Some(start) = rest.find(marker) {
+        let after = &rest[start + marker.len()..];
+        let Some(end) = after.find("</S>") else { break };
+        errors.push(decode_clixml_text(&after[..end]));
+        rest = &after[end + 4..];
+    }
+    if errors.is_empty() {
+        return "PowerShell diagnostics were suppressed (CLIXML).".into();
+    }
+    errors.join("\n")
+}
+
+/// PowerShell echoes the whole encoded statement in some error records. Drop
+/// the technical preamble up to the user's command so the tool card stays
+/// readable (and wrapped lines do not defeat an exact string replace).
+fn strip_powershell_prefix(text: &str, command: &str) -> String {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("$ProgressPreference") {
+        if let Some(pos) = text.find(command) {
+            return text[pos..].to_string();
+        }
+    }
+    text.to_string()
+}
+
+fn decode_clixml_text(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+        .replace("_x000D_", "\r")
+        .replace("_x000A_", "\n")
+        .replace("_x0009_", "\t")
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.into()
@@ -620,5 +672,24 @@ mod tests {
             .unwrap();
         assert!(native.content.contains("Привет"), "{}", native.content);
         assert!(!native.content.contains('�'), "{}", native.content);
+
+        let err = ShellRun
+            .execute(
+                &ctx,
+                json!({"command": "Write-Error 'Тестовая ошибка'", "timeout_secs": 30}),
+            )
+            .await
+            .unwrap();
+        assert!(!err.content.contains("#< CLIXML"), "{}", err.content);
+        assert!(!err.content.contains("$ProgressPreference"), "{}", err.content);
+        assert!(err.content.contains("Тестовая ошибка"), "{}", err.content);
+    }
+
+    #[test]
+    fn clixml_error_is_decoded() {
+        let raw = "#< CLIXML\r\n<Objs><S S=\"Error\">Ошибка_x000D__x000A_</S></Objs>";
+        let clean = clean_powershell_stream(raw);
+        assert!(!clean.contains("CLIXML"), "{}", clean);
+        assert!(clean.contains("Ошибка"), "{}", clean);
     }
 }

@@ -29,7 +29,7 @@ flowchart LR
 - Voice: cpal WASAPI, VAD, resample, whisper.cpp HTTP/CLI, SAPI TTS.
 - Local API: Axum, SSE, токен, 30+ endpoints.
 - Avalonia GUI: чат, задачи, память, MCP, инструменты, агенты, провайдеры, голос, мониторинг, журнал, настройки; Markdown, tray, PTT.
-- 19 unit + 7 integration тестов.
+- 20 unit + 7 integration тестов.
 - Документация: UPSTREAM_ANALYSIS, ARCHITECTURE, PORTING_MAP, IMPLEMENTATION_STATUS, BUILD, TEST_REPORT, BENCHMARKS.
 - Portable zip 77.3 MB и установщик Inno Setup 53.3 MB; silent install/uninstall проверены.
 
