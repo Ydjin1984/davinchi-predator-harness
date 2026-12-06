@@ -1,0 +1,132 @@
+# Отчёт о тестировании
+
+> Дата: 2026-12-06. Все результаты ниже получены запуском команд на этой машине; фиктивных прогонов нет.
+
+## 1. Пирамида тестов
+
+```mermaid
+flowchart TD
+    U["Unit: 16<br/>context, memory, permissions, store, voice, DPAPI"] --> I["Integration: 5<br/>agent loop, approvals, cancel, MCP stdio/http"]
+    I --> M["Manual E2E: GUI + Kibborg 8091"]
+    M --> V["Manual voice: русский WAV -> Whisper"]
+    V --> R["Release build / smoke"]
+```
+
+## 2. Автоматические тесты
+
+### 2.1 Unit
+
+```text
+cargo test -p davinci-core --lib
+running 16 tests ... 16 passed; 0 failed
+```
+
+Покрыто:
+
+| Тест | Что проверяет |
+|---|---|
+| `context::russian_estimate_is_reasonable` | оценка токенов кириллицы |
+| `context::compaction_preserves_goal` | цель не теряется при сжатии |
+| `memory::redacts_keys` | redaction секретов |
+| `memory::save_search_and_dedupe` | FTS/дедупликация |
+| `memory::refuses_secret_only_record` | запрет записи секрета |
+| `permissions::denies_path_escape` | path traversal |
+| `permissions::asks_for_write` | approval на запись |
+| `permissions::denies_network_by_default` | сетевая политика |
+| `store::session_task_roundtrip` | сессии/задачи |
+| `store::memory_search_works` | FTS |
+| `store::approvals_roundtrip` | approvals |
+| `voice::resampling_changes_length` | ресемплинг |
+| `voice::vad_trims_silence` | VAD |
+| `voice::silent_clip_is_rejected` | тишина |
+| `secrets::dpapi_roundtrip` | DPAPI |
+
+### 2.2 Интеграционные
+
+```text
+cargo test -p davinci-core --test agent_loop
+3 passed
+```
+
+| Тест | Сценарий | Результат |
+|---|---|---|
+| `agent_loop_executes_tool_and_verifies` | mock OpenAI SSE → tool call `system_info` → verify JSON → COMPLETED | pass |
+| `write_requires_approval_and_resumes` | `fs_write` → WAITING_APPROVAL → approve → файл записан → COMPLETED | pass |
+| `cancel_stops_task` | отмена во время выполнения | pass |
+
+```text
+cargo test -p davinci-core --test mcp_stdio
+1 passed
+cargo test -p davinci-core --test mcp_http
+1 passed
+```
+
+MCP STDIO: initialize, tools/list, tools/call, resources/list, prompts/list, disconnect.
+MCP HTTP: initialize, tools/list, tools/call (uppercase), read_only permission.
+
+## 3. E2E с реальной моделью
+
+| Шаг | Команда/действие | Результат |
+|---|---|---|
+| Модели | `GET http://127.0.0.1:8091/v1/models` | 200, `Kibborg_Flash_v5.7`, 262144 |
+| Чат API | `POST /api/chat` | COMPLETED, 2386/21 токенов, ~2.7 s |
+| GUI | ввод через UI Automation, кнопка Send | ответ «ОК2», статус COMPLETED, TTFT 922 ms |
+| GUI история | клик по сессии | оба сообщения и агентский ответ отрисованы |
+| Markdown | запрос таблицы + кода | UIA видит ячейки «Параметр/Значение» и блок `fn main()` |
+| Release | `dist\DaVinchi-Dictator\DaVinchi.Desktop.exe` | self-contained запуск, backend 12.8 MB WS, чат COMPLETED |
+| Voice API | `POST /api/voice/transcribe` | 293 ms, русский текст |
+| PTT | Ctrl+Alt+Space down/up | `recording:true` → `false`, запись остановлена |
+| Tray | WM_CLOSE | окно скрыто, процесс жив, tray-иконка найдена через UIA |
+| Tray restore | Invoke tray icon | окно восстановлено |
+
+## 4. Голос
+
+```text
+SAPI: Microsoft Irina Desktop (ru-RU)
+WAV: 308 240 bytes
+curl POST /inference (ru)
+-> "Проверка распознавания русской речи
+    Довинчи диктатор готов к работе"
+HTTP latency: 283 ms
+CLI transcribe: 597 ms
+```
+
+Модель: `ggml-large-v3-turbo-q5_0.bin`, whisper.cpp server, CUDA, GPU.
+
+## 5. GUI smoke
+
+- Запуск без backend: GUI поднял `davinci.exe serve`, дождался health.
+- Ошибка NullReference при первом запуске (событие TabControl до инициализации полей) — исправлена guard-проверкой; повторный запуск чистый.
+- SSE payload: исправлено извлечение `data.data`; после этого ответ и метрики отображаются.
+- Скриншот: `docs/screenshots/main-window.png` (1968×1272).
+
+## 6. Что не покрыто автоматизацией
+
+| Область | Причина |
+|---|---|
+| Anthropic API | нет ключа |
+| MCP SSE | нет mock SSE-сервера в тестах |
+| Реальный микрофон | требуется пользователь; проверен WAV-путь |
+| TTS | зависит от SAPI-голоса |
+| Installer | не собран |
+| Scheduler tick | нет короткого теста |
+
+## 7. Финальная release-проверка (2026-12-06 11:16 UTC)
+
+| Проверка | Результат |
+|---|---|
+| `cargo build --release` | успешно, `davinci.exe` 10.75 MB |
+| `dotnet publish -r win-x64 --self-contained` | успешно, dist 216 MB |
+| Release GUI | окно открылось, health OK |
+| Release backend | 12.8 MB working set |
+| Чат «ФИНАЛ» | COMPLETED за 1.55 s, 2373/4 токена |
+| `task_events` | 6 событий, объекты с seq/kind |
+| Voice endpoint | 293 ms |
+| Markdown table/code | отрисованы |
+
+## 8. Итог
+
+- 21 автоматический тест: 16 unit + 5 integration, все pass.
+- Реальный локальный LLM, GUI, approvals, память, MCP, русский STT — проверены.
+- Release-сборка запускается и работает.
+- Продукт не объявляется полностью готовым по пунктам «installer/signing/полная локализация».

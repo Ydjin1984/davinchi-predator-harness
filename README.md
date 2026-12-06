@@ -1,0 +1,86 @@
+# DaVinchi Dictator
+
+**Native Windows AI Harness** — самостоятельный агентный runtime с чатом, инструментами, памятью, MCP, голосом и локальным API. Rust core + Avalonia UI. Без Telegram и macOS.
+
+![Главное окно](docs/screenshots/main-window.png)
+
+## Что это
+
+```mermaid
+flowchart LR
+    UI["Avalonia GUI"] --> API["Loopback API"]
+    API --> RT["Rust Agent Runtime"]
+    RT --> LLM["Kibborg / Ollama /<br/>DeepSeek / OpenAI / Anthropic"]
+    RT --> TOOLS["Tools + Windows API"]
+    RT --> MCP["MCP servers"]
+    RT --> MEM["SQLite memory"]
+    RT --> VOICE["Whisper STT"]
+```
+
+Это не оболочка чата: задача живёт как состояние (`CREATED → PLANNING → RUNNING → VERIFYING → COMPLETED`), имеет план, лимиты, журнал, approvals, отмену, паузу и восстановление после перезапуска.
+
+## Возможности
+
+| Блок | Реализация |
+|---|---|
+| Агентный цикл | plan → tool call → observation → verify, лимиты итераций/токенов/времени |
+| LLM | OpenAI-compatible, Anthropic, DeepSeek, Ollama, llama.cpp, LM Studio, custom |
+| Контекст | оценка токенов, компактизация, сохранение целей |
+| Память | SQLite FTS5 + embeddings, candidate/validated/trusted |
+| MCP | STDIO, Streamable HTTP, SSE, tools/resources/prompts |
+| Инструменты | файлы, shell, HTTP, clipboard, screenshot, окна, UIA, уведомления |
+| Безопасность | allowlist путей, approvals, DPAPI, loopback-only API, audit |
+| Голос | WASAPI capture, VAD, whisper.cpp, RU/EN, PTT Ctrl+Alt+Space |
+| GUI | 11 разделов, Markdown, таблицы, код, метрики, tray |
+| API | Axum + SSE, токен, CLI |
+
+## Быстрый старт
+
+```powershell
+cd E:\Dictator\DaVinchi-Dictator
+cargo build --release -p davinci-cli
+dotnet publish desktop/DaVinchi.Desktop/DaVinchi.Desktop.csproj -c Release -r win-x64 --self-contained true -o dist/DaVinchi-Dictator
+Copy-Item target/release/davinci.exe dist/DaVinchi-Dictator/
+.\dist\DaVinchi-Dictator\DaVinchi.Desktop.exe
+```
+
+GUI сам поднимет runtime. Конфигурация: `%LOCALAPPDATA%\davinchi\DaVinchiDictator\data\config.json`. Подробности — [docs/BUILD.md](docs/BUILD.md).
+
+## Локальная модель
+
+По умолчанию: `http://127.0.0.1:8091/v1`, модель `Kibborg_Flash_v5.7`, окно 262144. Порт 8083 — keyed proxy (401 без ключа), 8091 — локальный ingress. Сервер Kibborg не изменяется.
+
+## Проверки
+
+```powershell
+cargo test -p davinci-core
+```
+
+16 unit + 5 integration тестов. Реальный чат с Kibborg, русский Whisper и GUI проверены вручную. См. [docs/TEST_REPORT.md](docs/TEST_REPORT.md) и [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## Статус
+
+- [x] Core runtime, streaming, tools, memory, MCP, approvals
+- [x] GUI, tray, PTT, мониторинг
+- [x] Локальный Kibborg, русский STT
+- [ ] Release installer + подпись
+- [ ] Полная RU/EN-локализация всех строк
+- [ ] Автотест MCP SSE
+
+Подробно: [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md).
+
+## Документация
+
+| Документ | Содержание |
+|---|---|
+| [UPSTREAM_ANALYSIS](docs/UPSTREAM_ANALYSIS.md) | аудит Telegram Dictator, лицензии, Kibborg |
+| [ARCHITECTURE](docs/ARCHITECTURE.md) | модули, цикл, безопасность |
+| [PORTING_MAP](docs/PORTING_MAP.md) | соответствие функций |
+| [BUILD](docs/BUILD.md) | сборка и запуск |
+| [TEST_REPORT](docs/TEST_REPORT.md) | фактические тесты |
+| [BENCHMARKS](docs/BENCHMARKS.md) | замеры |
+| [CHANGELOG](CHANGELOG.md) | этапы |
+
+## Лицензия
+
+Код этого проекта — MIT (см. [LICENSE](LICENSE)). Оригинальный Telegram Dictator не имеет корневой лицензии; его код не копировался, использован только аудит архитектуры.
