@@ -271,13 +271,20 @@ impl Tool for ShellRun {
             return Err(HarnessError::Tool(format!("cwd does not exist: {}", cwd.display())));
         }
         let timeout = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(ctx.config.permissions.shell_timeout_secs).min(900);
+        // Windows PowerShell otherwise writes redirected output in the active
+        // OEM code page; Russian service names then become U+FFFD. Force UTF-8
+        // and suppress CLIXML progress records on stderr.
+        let wrapped = format!(
+            "$ProgressPreference='SilentlyContinue'; $null = chcp 65001; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; {}",
+            command
+        );
         let encoded = {
             use base64::Engine;
-            let utf16: Vec<u8> = command.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+            let utf16: Vec<u8> = wrapped.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
             base64::engine::general_purpose::STANDARD.encode(utf16)
         };
         let mut child = tokio::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded])
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-EncodedCommand", &encoded])
             .current_dir(&cwd)
             .env("DAVINCI_WORKSPACE", &ctx.workspace)
             .stdout(std::process::Stdio::piped())
@@ -287,8 +294,8 @@ impl Tool for ShellRun {
         let out = tokio::time::timeout(Duration::from_secs(timeout), child.wait_with_output()).await;
         let (stdout, stderr, code) = match out {
             Ok(Ok(o)) => (
-                String::from_utf8_lossy(&o.stdout).to_string(),
-                String::from_utf8_lossy(&o.stderr).to_string(),
+                String::from_utf8_lossy(&o.stdout).trim_start_matches('\u{feff}').to_string(),
+                String::from_utf8_lossy(&o.stderr).trim_start_matches('\u{feff}').to_string(),
                 o.status.code(),
             ),
             Ok(Err(e)) => return Err(HarnessError::Tool(e.to_string())),
@@ -569,4 +576,49 @@ fn hash(s: &str) -> String {
     let mut h = Sha256::new();
     h.update(s.as_bytes());
     format!("{:x}", h.finalize())
+}
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::events::EventBus;
+    use crate::memory::MemoryManager;
+    use crate::permissions::PermissionManager;
+    use crate::store::Store;
+
+    #[tokio::test]
+    async fn shell_run_returns_utf8_cyrillic() {
+        let store = Store::open_in_memory().unwrap();
+        let cfg = AppConfig::default();
+        let ctx = ToolContext {
+            workspace: std::env::temp_dir(),
+            config: cfg.clone(),
+            task_id: None,
+            agent_id: None,
+            session_id: None,
+            store: store.clone(),
+            events: EventBus::default(),
+            permissions: PermissionManager::new(cfg.permissions.clone()),
+            memory: Arc::new(MemoryManager::new(store)),
+        };
+        let out = ShellRun
+            .execute(
+                &ctx,
+                json!({"command": "Write-Output 'Привет, мир'", "timeout_secs": 30}),
+            )
+            .await
+            .unwrap();
+        assert!(out.content.contains("Привет, мир"), "{}", out.content);
+        assert!(!out.content.contains('�'), "{}", out.content);
+
+        let native = ShellRun
+            .execute(
+                &ctx,
+                json!({"command": "cmd /c echo Привет", "timeout_secs": 30}),
+            )
+            .await
+            .unwrap();
+        assert!(native.content.contains("Привет"), "{}", native.content);
+        assert!(!native.content.contains('�'), "{}", native.content);
+    }
 }

@@ -29,7 +29,7 @@ flowchart LR
 - Voice: cpal WASAPI, VAD, resample, whisper.cpp HTTP/CLI, SAPI TTS.
 - Local API: Axum, SSE, токен, 30+ endpoints.
 - Avalonia GUI: чат, задачи, память, MCP, инструменты, агенты, провайдеры, голос, мониторинг, журнал, настройки; Markdown, tray, PTT.
-- 18 unit + 7 integration тестов.
+- 19 unit + 7 integration тестов.
 - Документация: UPSTREAM_ANALYSIS, ARCHITECTURE, PORTING_MAP, IMPLEMENTATION_STATUS, BUILD, TEST_REPORT, BENCHMARKS.
 - Portable zip 77.3 MB и установщик Inno Setup 53.3 MB; silent install/uninstall проверены.
 
@@ -43,6 +43,7 @@ flowchart LR
 - Зависание GUI при переключении разделов: routed `SelectionChanged` от дочерних списков рекурсивно перезапускал `LoadTasksAsync`; добавлен guard по источнику, отмена загрузки и лимит списка памяти.
 - Нечитаемые подписи: `Take(16).ToString()` выводил имя LINQ-типа; JSON сериализовался с экранированием кириллицы.
 - Повреждённый fallback-путь к `davinci.exe` в `BackendManager`.
+- Кириллица в `shell_run` и Windows-интеграции: принудительный UTF-8, `-OutputFormat Text`, подавление CLIXML-прогресса и срез BOM.
 
 ### Added
 

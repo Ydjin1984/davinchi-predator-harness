@@ -280,9 +280,15 @@ pub async fn gpu_status() -> Value {
 }
 
 async fn run_powershell(script: &str, timeout_secs: u64) -> Result<String> {
-    let encoded = base64_wide(script);
+    // Keep Windows PowerShell output UTF-8 for Russian window titles and UI
+    // Automation names, and suppress CLIXML progress on stderr.
+    let wrapped = format!(
+        "$ProgressPreference='SilentlyContinue'; $null = chcp 65001; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; {}",
+        script
+    );
+    let encoded = base64_wide(&wrapped);
     let mut child = tokio::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded])
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-EncodedCommand", &encoded])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
@@ -290,7 +296,9 @@ async fn run_powershell(script: &str, timeout_secs: u64) -> Result<String> {
     let out = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), child.wait_with_output()).await;
     match out {
         Ok(Ok(o)) => {
-            let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+            let stdout = String::from_utf8_lossy(&o.stdout)
+                .trim_start_matches('\u{feff}')
+                .to_string();
             if !o.status.success() && stdout.trim().is_empty() {
                 return Err(HarnessError::Tool(format!(
                     "PowerShell failed ({}): {}",

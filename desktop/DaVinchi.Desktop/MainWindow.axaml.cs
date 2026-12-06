@@ -60,6 +60,13 @@ public partial class MainWindow : Window
         DebugLog.Init(logDir);
         DebugLog.Write("INFO", "MainWindow constructing");
         InitializeComponent();
+        var assembly = typeof(MainWindow).Assembly;
+        var version = assembly.GetName().Version?.ToString(3) ?? "0.1.0";
+        var buildTime = string.IsNullOrEmpty(assembly.Location) || !File.Exists(assembly.Location)
+            ? default
+            : File.GetLastWriteTime(assembly.Location);
+        var buildLabel = buildTime == default ? "build unknown" : $"build {buildTime:yyyy-MM-dd HH:mm}";
+        BuildInfoText.Text = $"v{version} · {buildLabel} · Rust core · Avalonia UI";
         AutoApproveCheck.IsCheckedChanged += OnAutoApproveChanged;
         Loaded += OnLoaded;
         Closing += OnClosing;
