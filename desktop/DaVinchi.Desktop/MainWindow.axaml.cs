@@ -282,9 +282,7 @@ public partial class MainWindow : Window
         SettingsApiText.Text = $"API: {_backend.BaseUrl} (loopback)";
         SettingsConfigText.Text = $"Конфигурация: {_backend.ConfigPath}";
         SettingsWorkspaceBox.Text = _backend.Workspace;
-        ConnectionText.Text = "runtime online";
-        HealthDot.Fill = Brush.Parse("#34D399");
-        SidebarStatus.Text = "runtime: online";
+        SetConnection(true);
         try
         {
             await LoadAgentsAsync();
@@ -306,6 +304,13 @@ public partial class MainWindow : Window
         }
     }
 
+    private void SetConnection(bool online)
+    {
+        ConnectionText.Text = online ? "runtime online" : "runtime offline";
+        HealthDot.Fill = Brush.Parse(online ? "#34D399" : "#E11D2E");
+        SidebarStatus.Text = online ? "runtime: online" : "runtime: offline";
+    }
+
     private async Task StreamEventsAsync()
     {
         if (_api == null) return;
@@ -314,6 +319,7 @@ public partial class MainWindow : Window
         {
             try
             {
+                await Dispatcher.UIThread.InvokeAsync(() => SetConnection(true));
                 await foreach (var ev in _api.StreamAsync("/api/events", _cts.Token))
                 {
                     failures = 0;
@@ -325,13 +331,18 @@ public partial class MainWindow : Window
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
                     if (_streaming) FinishStreaming();
+                    SetConnection(false);
                     SetStatus("Соединение с runtime потеряно. Переподключение…");
                 });
             }
             catch (OperationCanceledException) { break; }
             catch (Exception ex)
             {
-                await Dispatcher.UIThread.InvokeAsync(() => SetStatus("Поток событий: " + ex.Message));
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    SetConnection(false);
+                    SetStatus("Поток событий: " + ex.Message);
+                });
             }
             try
             {
@@ -1861,6 +1872,7 @@ public partial class MainWindow : Window
             _ => Brush.Parse("#8D97AA")
         };
         TopTaskText.Text = status == "IDLE" ? "" : "статус: " + StatusLabel(status);
+        AgentStateText.Text = $"{AgentLabel(SelectedAgentId(), "Оркестратор")}: {StatusLabel(status).ToLowerInvariant()}";
         var running = status is "RUNNING" or "PLANNING" or "VERIFYING";
         PauseButton.IsEnabled = running;
         ResumeButton.IsEnabled = status == "PAUSED";
@@ -2141,9 +2153,27 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnOpenTaskClick(object? sender, RoutedEventArgs e)
+    private async void OnOpenTaskClick(object? sender, RoutedEventArgs e)
     {
-        if (_taskId != null) ShowSection("tasks");
+        // "Открыть" must do something visible: jump to the chat of the
+        // selected task instead of reloading the section we are already in.
+        var id = (TaskList.SelectedItem as ListBoxItem)?.Tag as string ?? _taskId;
+        if (_api == null || string.IsNullOrEmpty(id)) return;
+        try
+        {
+            var detail = await _api.GetAsync($"/api/tasks/{id}");
+            if (!detail.TryGetProperty("task", out var task)) return;
+            var sid = S(task, "session_id");
+            if (string.IsNullOrEmpty(sid)) return;
+            await OpenSessionAsync(sid);
+            ShowChat();
+            SetStatus("Открыт диалог задачи " + Shorten(id, 8) + ".");
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("ERROR", "Open task failed", ex);
+            SetStatus("Открыть задачу: " + ex.Message);
+        }
     }
 
     // ---------------- tasks ----------------
@@ -2196,7 +2226,7 @@ public partial class MainWindow : Window
         catch (Exception ex) { TaskDetailText.Text = ex.Message; }
     }
 
-    private async void OnOpenTaskClickDetail(object? sender, RoutedEventArgs e) { await Task.CompletedTask; }
+
 
     private void OnCancelTaskClick(object? sender, RoutedEventArgs e) => _ = StopSelectedTaskAsync("/cancel");
     private void OnPauseTaskClick(object? sender, RoutedEventArgs e) => _ = StopSelectedTaskAsync("/pause");
@@ -2453,7 +2483,7 @@ public partial class MainWindow : Window
         UpdateModelBadge();
     }
 
-    private void OnAgentSelected(object? sender, SelectionChangedEventArgs e) => UpdateModelBadge();
+
 
     private void UpdateModelBadge()
     {
@@ -2712,7 +2742,7 @@ public partial class MainWindow : Window
         catch (Exception ex) { SetStatus(ex.Message); }
     }
 
-    private void OnApprovalClick(object? sender, RoutedEventArgs e) { }
+
 
     private void SetAutoApproveCheck(bool value)
     {
