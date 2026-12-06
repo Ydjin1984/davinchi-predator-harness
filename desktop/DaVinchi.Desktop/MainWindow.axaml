@@ -185,13 +185,18 @@
             </ScrollViewer>
           </Border>
           <Border Grid.Row="2" Classes="card" Margin="0,10,0,0" Padding="10">
-            <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto">
-              <TextBox Grid.Row="0" Grid.ColumnSpan="2" x:Name="InputBox" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="58" MaxHeight="150" Watermark="Опишите задачу. Ctrl+Enter — отправить, Enter — перенос строки." KeyDown="OnInputKeyDown" />
-              <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
+            <Grid RowDefinitions="Auto,Auto,Auto" ColumnDefinitions="*,Auto">
+              <WrapPanel Grid.Row="0" Grid.ColumnSpan="2" x:Name="AttachmentTray" IsVisible="False" Margin="0,0,0,6" />
+              <TextBox Grid.Row="1" Grid.ColumnSpan="2" x:Name="InputBox" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="58" MaxHeight="150"
+                       Watermark="Опишите задачу. Ctrl+Enter — отправить. Файлы: перетащите, 📎 или Ctrl+V."
+                       KeyDown="OnInputKeyDown" />
+              <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
+                <Button x:Name="AttachButton" Content="📎" Classes="ghost" Click="OnAttachClick"
+                        ToolTip.Tip="Прикрепить любой файл. Можно перетащить файл в окно или вставить из буфера через Ctrl+V." />
                 <Button x:Name="StopButton" Content="■ Стоп" Classes="ghost" IsEnabled="False" Click="OnStopClick" />
                 <Button x:Name="SendButton" Content="Отправить ↵" Classes="accent" Click="OnSendClick" />
               </StackPanel>
-              <TextBlock Grid.Row="1" Grid.Column="0" x:Name="ComposerHint" Text="Разрешённый workspace; действия вне него требуют подтверждения." FontSize="10" Classes="muted" VerticalAlignment="Center" Margin="2,8,0,0" />
+              <TextBlock Grid.Row="2" Grid.Column="0" x:Name="ComposerHint" Text="Разрешённый workspace; действия вне него требуют подтверждения." FontSize="10" Classes="muted" VerticalAlignment="Center" Margin="2,8,0,0" />
             </Grid>
           </Border>
         </Grid>

@@ -17,10 +17,18 @@ use tokio::sync::RwLock;
 use tokio::sync::mpsc::Sender;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImagePart {
+    pub mime: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     #[serde(default)]
     pub content: String,
+    #[serde(default)]
+    pub images: Vec<ImagePart>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -40,6 +48,7 @@ impl From<&Message> for ChatMessage {
             }
             .into(),
             content: m.content.clone(),
+            images: Vec::new(),
             name: m.name.clone(),
             tool_calls: m.tool_calls.clone(),
             tool_call_id: m.tool_call_id.clone(),
@@ -241,6 +250,18 @@ pub fn messages_to_openai(messages: &[ChatMessage]) -> Value {
                             "function": {"name": c.name, "arguments": c.arguments.to_string()}
                         })).collect::<Vec<_>>(),
                     })
+                } else if !m.images.is_empty() {
+                    let mut parts: Vec<Value> = Vec::with_capacity(m.images.len() + 1);
+                    if !m.content.is_empty() {
+                        parts.push(json!({"type": "text", "text": m.content}));
+                    }
+                    for image in &m.images {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": {"url": format!("data:{};base64,{}", image.mime, image.data_base64)}
+                        }));
+                    }
+                    json!({"role": m.role, "content": parts})
                 } else {
                     json!({"role": m.role, "content": m.content})
                 }
@@ -248,3 +269,25 @@ pub fn messages_to_openai(messages: &[ChatMessage]) -> Value {
             .collect(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_serializes_image_parts() {
+        let message = ChatMessage {
+            role: "user".into(),
+            content: "look".into(),
+            images: vec![ImagePart { mime: "image/png".into(), data_base64: "ABC".into() }],
+            name: None,
+            tool_calls: vec![],
+            tool_call_id: None,
+        };
+        let value = messages_to_openai(&[message]);
+        assert_eq!(value[0]["content"][0]["type"], "text");
+        assert_eq!(value[0]["content"][1]["type"], "image_url");
+        assert_eq!(value[0]["content"][1]["image_url"]["url"], "data:image/png;base64,ABC");
+    }
+}
+

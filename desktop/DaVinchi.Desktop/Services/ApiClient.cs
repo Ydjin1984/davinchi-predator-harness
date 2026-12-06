@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
@@ -75,6 +76,54 @@ public sealed class ApiClient : IDisposable
         if (string.IsNullOrWhiteSpace(text)) return default;
         using var doc = JsonDocument.Parse(text);
         return doc.RootElement.Clone();
+    }
+
+    /// <summary>Multipart upload of local files; the runtime stores them inside the workspace.</summary>
+    public async Task<JsonElement> UploadFilesAsync(string path, IReadOnlyList<string> files, CancellationToken ct = default)
+    {
+        using var form = new MultipartFormDataContent();
+        foreach (var file in files)
+        {
+            var bytes = await File.ReadAllBytesAsync(file, ct);
+            var part = new ByteArrayContent(bytes);
+            part.Headers.ContentType = new MediaTypeHeaderValue(GuessMime(file));
+            form.Add(part, "file", Path.GetFileName(file));
+        }
+        using var req = new HttpRequestMessage(HttpMethod.Post, BaseUrl + path) { Content = form };
+        req.Headers.Add("x-davinci-token", Token);
+        using var resp = await _http.SendAsync(req, ct);
+        var text = await resp.Content.ReadAsStringAsync(ct);
+        if (!resp.IsSuccessStatusCode)
+            throw new ApiException((int)resp.StatusCode, text);
+        using var doc = JsonDocument.Parse(text);
+        return doc.RootElement.Clone();
+    }
+
+    public static string GuessMime(string path)
+    {
+        return Path.GetExtension(path).ToLowerInvariant() switch
+        {
+            ".png" => "image/png",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".gif" => "image/gif",
+            ".webp" => "image/webp",
+            ".bmp" => "image/bmp",
+            ".svg" => "image/svg+xml",
+            ".pdf" => "application/pdf",
+            ".txt" or ".log" => "text/plain",
+            ".md" => "text/markdown",
+            ".json" => "application/json",
+            ".csv" => "text/csv",
+            ".xml" => "application/xml",
+            ".zip" => "application/zip",
+            ".mp3" => "audio/mpeg",
+            ".wav" => "audio/wav",
+            ".mp4" => "video/mp4",
+            ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            _ => "application/octet-stream",
+        };
     }
 
     public async Task<JsonElement> PutAsync(string path, object? body = null, CancellationToken ct = default)

@@ -64,7 +64,24 @@ impl AnthropicProvider {
                     out.push(json!({"role":"assistant","content":blocks}));
                 }
                 _ => {
-                    out.push(json!({"role":"user","content":[{"type":"text","text":m.content}]}));
+                    let mut blocks: Vec<Value> = Vec::new();
+                    if !m.content.is_empty() {
+                        blocks.push(json!({"type":"text","text":m.content}));
+                    }
+                    for image in &m.images {
+                        blocks.push(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": image.mime,
+                                "data": image.data_base64,
+                            }
+                        }));
+                    }
+                    if blocks.is_empty() {
+                        blocks.push(json!({"type":"text","text":"(empty)"}));
+                    }
+                    out.push(json!({"role":"user","content":blocks}));
                 }
             }
         }

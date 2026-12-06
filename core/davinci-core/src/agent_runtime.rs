@@ -5,7 +5,8 @@ use crate::config::{AppConfig, ConfigStore};
 use crate::context::{estimate_messages, estimate_tokens, ContextManager};
 use crate::error::{HarnessError, Result};
 use crate::events::EventBus;
-use crate::llm::{ChatMessage, ChatRequest, LlmProvider, ProviderRegistry, StreamEvent, ToolSpec};
+use crate::llm::{ChatMessage, ChatRequest, ImagePart, LlmProvider, ProviderRegistry, StreamEvent, ToolSpec};
+use base64::Engine as _;
 use crate::mcp::McpManager;
 use crate::memory::{extract_candidates, MemoryManager, ProviderEmbedder};
 use crate::model::*;
@@ -414,10 +415,11 @@ impl Runtime {
         }));
 
         let mut messages = Vec::with_capacity(built.messages.len() + 1);
-        messages.push(ChatMessage { role: "system".into(), content: system, name: None, tool_calls: vec![], tool_call_id: None });
+        messages.push(ChatMessage { role: "system".into(), content: system, images: vec![], name: None, tool_calls: vec![], tool_call_id: None });
         for m in &built.messages {
             messages.push(ChatMessage::from(m));
         }
+        self.inject_attachment_images(&mut messages).await;
         let mut req = ChatRequest::new(agent.model.clone(), messages);
         req.tools = tool_specs;
         req.temperature = agent.temperature;
@@ -426,6 +428,40 @@ impl Runtime {
         req.reasoning_effort = pcfg.reasoning_effort.clone();
         let _ = cfg;
         Ok(req)
+    }
+
+    /// Load attached images for recent user messages so multimodal providers
+    /// actually see them. Text paths stay in the message for text-only models
+    /// and for the file tools.
+    async fn inject_attachment_images(&self, messages: &mut [ChatMessage]) {
+        const MAX_IMAGES: usize = 8;
+        const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+        const MAX_TOTAL_BYTES: usize = 20 * 1024 * 1024;
+        let mut budget = MAX_TOTAL_BYTES;
+        let mut count = 0usize;
+
+        for message in messages.iter_mut().rev() {
+            if message.role != "user" || !message.images.is_empty() {
+                continue;
+            }
+            for (mime, path) in attachment_images(&message.content) {
+                if count >= MAX_IMAGES || budget < 1024 {
+                    break;
+                }
+                let Ok(bytes) = tokio::fs::read(&path).await else {
+                    continue;
+                };
+                if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES || bytes.len() > budget {
+                    continue;
+                }
+                budget -= bytes.len();
+                count += 1;
+                message.images.push(ImagePart {
+                    mime,
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                });
+            }
+        }
     }
 
     async fn build_system_prompt(&self, task: &Task, agent: &AgentProfile) -> String {
@@ -880,8 +916,8 @@ impl Runtime {
         if should_verify && task.verify_rounds < 2 {
             if let Ok(provider) = self.providers.get(&agent.provider_id).await {
                 let mut req = ChatRequest::new(agent.model.clone(), vec![
-                    ChatMessage { role: "system".into(), content: "Ты — строгий Reviewer. Проверь, достигнута ли цель задачи по финальному ответу и результатам инструментов. Верни только JSON: {\"complete\": true|false, \"reason\": \"...\", \"missing\": [\"...\"]}. Не выдумывай требований, которых не было.".into(), name: None, tool_calls: vec![], tool_call_id: None },
-                    ChatMessage { role: "user".into(), content: format!("ЦЕЛЬ:\n{}\n\nПЛАН:\n{}\n\nФИНАЛЬНЫЙ ОТВЕТ:\n{}", task.goal, serde_json::to_string(&task.plan).unwrap_or_default(), truncate_text(final_text, 12000)), name: None, tool_calls: vec![], tool_call_id: None },
+                    ChatMessage { role: "system".into(), images: vec![], content: "Ты — строгий Reviewer. Проверь, достигнута ли цель задачи по финальному ответу и результатам инструментов. Верни только JSON: {\"complete\": true|false, \"reason\": \"...\", \"missing\": [\"...\"]}. Не выдумывай требований, которых не было.".into(), name: None, tool_calls: vec![], tool_call_id: None },
+                    ChatMessage { role: "user".into(), images: vec![], content: format!("ЦЕЛЬ:\n{}\n\nПЛАН:\n{}\n\nФИНАЛЬНЫЙ ОТВЕТ:\n{}", task.goal, serde_json::to_string(&task.plan).unwrap_or_default(), truncate_text(final_text, 12000)), name: None, tool_calls: vec![], tool_call_id: None },
                 ]);
                 req.temperature = 0.0;
                 req.max_tokens = 800;
@@ -1173,8 +1209,8 @@ impl Runtime {
     ) -> Result<Value> {
         let provider = self.providers.get(provider_id).await?;
         let mut req = ChatRequest::new(model, vec![
-            ChatMessage { role: "system".into(), content: system.into(), name: None, tool_calls: vec![], tool_call_id: None },
-            ChatMessage { role: "user".into(), content: user.into(), name: None, tool_calls: vec![], tool_call_id: None },
+            ChatMessage { role: "system".into(), content: system.into(), images: vec![], name: None, tool_calls: vec![], tool_call_id: None },
+            ChatMessage { role: "user".into(), content: user.into(), images: vec![], name: None, tool_calls: vec![], tool_call_id: None },
         ]);
         req.temperature = 0.0;
         req.max_tokens = 4096;
@@ -1208,3 +1244,59 @@ fn truncate_text(s: &str, max: usize) -> String {
         s.chars().take(max).collect::<String>() + "…"
     }
 }
+/// Extract image attachments from the `<attachments>` block embedded in a user
+/// message. Non-image attachments are ignored: text-only models still get the
+/// paths in the message text and can read them with file tools.
+fn attachment_images(content: &str) -> Vec<(String, String)> {
+    let Some(start) = content.find("<attachments>") else {
+        return Vec::new();
+    };
+    let Some(relative_end) = content[start..].find("</attachments>") else {
+        return Vec::new();
+    };
+    let inner = &content[start..start + relative_end];
+    let Some(array_start) = inner.find('[') else {
+        return Vec::new();
+    };
+    let Some(array_end) = inner.rfind(']') else {
+        return Vec::new();
+    };
+    if array_end <= array_start {
+        return Vec::new();
+    }
+    let Ok(value) = serde_json::from_str::<Value>(&inner[array_start..=array_end]) else {
+        return Vec::new();
+    };
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let mime = item.get("mime")?.as_str()?;
+                    if !mime.starts_with("image/") {
+                        return None;
+                    }
+                    let path = item.get("path")?.as_str()?;
+                    Some((mime.to_string(), path.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::attachment_images;
+
+    #[test]
+    fn parses_only_image_attachments() {
+        let content = "<attachments>\n[{\"name\":\"a.png\",\"mime\":\"image/png\",\"size\":1,\"path\":\"C:/a.png\"},{\"name\":\"b.txt\",\"mime\":\"text/plain\",\"size\":1,\"path\":\"C:/b.txt\"}]\n</attachments>";
+        let images = attachment_images(content);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].0, "image/png");
+        assert_eq!(images[0].1, "C:/a.png");
+    }
+}
+

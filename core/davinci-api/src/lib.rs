@@ -97,6 +97,7 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
         .route("/api/sessions/{id}", get(get_session).delete(delete_session))
         .route("/api/sessions/{id}/messages", get(session_messages))
         .route("/api/sessions/{id}/events", get(session_events))
+        .route("/api/sessions/{id}/attachments", post(upload_attachments))
         .route("/api/skills", get(list_skills))
         .route("/api/chat", post(chat))
         .route("/api/structured", post(structured))
@@ -435,6 +436,11 @@ async fn get_session(State(state): State<AppState>, Path(id): Path<String>) -> R
 
 async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     state.runtime.store.delete_session(&id)?;
+    let attachments = PathBuf::from(&state.runtime.app_config().workspace_root)
+        .join(".davinci")
+        .join("attachments")
+        .join(&id);
+    let _ = std::fs::remove_dir_all(attachments);
     Ok(Json(json!({"ok": true})))
 }
 
@@ -450,6 +456,109 @@ async fn session_events(State(state): State<AppState>, Path(id): Path<String>, Q
 
 async fn list_skills() -> Json<Value> {
     Json(json!({"skills": davinci_core::skills::list()}))
+}
+
+/// Store chat attachments inside the workspace so the agent can read them with
+/// its normal file tools even when it is limited to the workspace root.
+async fn upload_attachments(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    mut multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .runtime
+        .store
+        .get_session(&id)?
+        .ok_or_else(|| HarnessError::NotFound(id.clone()))?;
+
+    let workspace = PathBuf::from(&state.runtime.app_config().workspace_root);
+    let root = workspace.join(".davinci").join("attachments").join(&id);
+    tokio::fs::create_dir_all(&root)
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("attachments dir: {e}")))?;
+
+    let mut saved = Vec::new();
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("multipart: {e}")))?
+    {
+        let original = field.file_name().unwrap_or("file").to_string();
+        let mime = field
+            .content_type()
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty() && s != "application/octet-stream")
+            .unwrap_or_else(|| mime_for_name(&original).to_string());
+        let bytes = field
+            .bytes()
+            .await
+            .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("file body: {e}")))?;
+        if bytes.len() > 64 * 1024 * 1024 {
+            return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "file is larger than 64 MB".into()));
+        }
+        let safe = sanitize_file_name(&original);
+        let stored_name = format!("{}_{}", &new_id().replace('-', "")[..10], safe);
+        let path = root.join(&stored_name);
+        tokio::fs::write(&path, &bytes)
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("save file: {e}")))?;
+        saved.push(json!({
+            "name": original,
+            "path": path.to_string_lossy(),
+            "size": bytes.len(),
+            "mime": mime,
+        }));
+        if saved.len() >= 10 {
+            break;
+        }
+    }
+
+    Ok(Json(json!({ "attachments": saved })))
+}
+
+fn sanitize_file_name(name: &str) -> String {
+    let base = std::path::Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let cleaned: String = base
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') { c } else { '_' })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ').to_string();
+    if trimmed.is_empty() { "file".into() } else { trimmed.chars().take(120).collect() }
+}
+
+fn mime_for_name(name: &str) -> &'static str {
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" | "log" => "text/plain",
+        "md" => "text/markdown",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
 }
 
 #[derive(Deserialize)]

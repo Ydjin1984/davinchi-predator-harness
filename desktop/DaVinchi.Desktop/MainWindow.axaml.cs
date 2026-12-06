@@ -14,6 +14,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -77,12 +78,24 @@ public partial class MainWindow : Window
     private readonly StringBuilder _deltaBuffer = new();
     private DispatcherTimer? _deltaTimer;
     private DispatcherTimer? _actionTicker;
+    private readonly List<ChatAttachment> _pendingAttachments = new();
+    private const string AttachOpen = "<attachments>";
+    private const string AttachClose = "</attachments>";
 
     private static readonly JsonSerializerOptions DisplayJson = new()
     {
         WriteIndented = true,
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
+
+    private sealed class ChatAttachment
+    {
+        public string Name = "";
+        public string Mime = "application/octet-stream";
+        public long Size;
+        public string Path = "";
+        public bool Temporary;
+    }
 
     private sealed class ActionCard
     {
@@ -127,6 +140,15 @@ public partial class MainWindow : Window
         _actionTicker = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         _actionTicker.Tick += (_, _) => UpdateRunningDurations();
         _actionTicker.Start();
+        DragDrop.SetAllowDrop(ChatPanel, true);
+        ChatPanel.AddHandler(DragDrop.DragOverEvent, OnComposerDragOver);
+        ChatPanel.AddHandler(DragDrop.DropEvent, OnComposerDrop);
+        DragDrop.SetAllowDrop(InputBox, true);
+        InputBox.AddHandler(DragDrop.DragOverEvent, OnComposerDragOver);
+        InputBox.AddHandler(DragDrop.DropEvent, OnComposerDrop);
+        // TextBox handles Ctrl+V itself, so the tunnel handler must run first:
+        // it attaches clipboard files/images and pastes text manually otherwise.
+        InputBox.AddHandler(InputElement.KeyDownEvent, OnInputPasteKeyDown, RoutingStrategies.Tunnel);
         Icon = new WindowIcon(Avalonia.Platform.AssetLoader.Open(new Uri("avares://DaVinchi.Desktop/Assets/app.ico")));
         var assembly = typeof(MainWindow).Assembly;
         var version = assembly.GetName().Version?.ToString(3) ?? "0.1.0";
@@ -496,6 +518,7 @@ public partial class MainWindow : Window
         _assistantRaw = "";
         _assistantText = null;
         _assistantBubble = null;
+        ClearPendingAttachments();
         ResetConversationMetrics();
         TaskGoalText.Text = "Нет активной задачи";
         SetTaskStatus("IDLE");
@@ -519,6 +542,23 @@ public partial class MainWindow : Window
     }
 
     private async void OnSendClick(object? sender, RoutedEventArgs e) => await SendAsync();
+    private async void OnInputPasteKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.V || !e.KeyModifiers.HasFlag(KeyModifiers.Control)) return;
+        e.Handled = true;
+        if (await TryAttachClipboardAsync()) return;
+        var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+        var text = clipboard == null ? null : await clipboard.TryGetTextAsync();
+        if (string.IsNullOrEmpty(text)) return;
+        var start = Math.Min(InputBox.SelectionStart, InputBox.SelectionEnd);
+        var length = Math.Abs(InputBox.SelectionEnd - InputBox.SelectionStart);
+        var current = InputBox.Text ?? "";
+        if (start < 0 || start > current.Length) start = current.Length;
+        if (start + length > current.Length) length = 0;
+        InputBox.Text = current.Remove(start, length).Insert(start, text);
+        InputBox.CaretIndex = start + text.Length;
+    }
+
     private async void OnInputKeyDown(object? sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter && e.KeyModifiers.HasFlag(KeyModifiers.Control))
@@ -531,24 +571,55 @@ public partial class MainWindow : Window
     private async Task SendAsync()
     {
         if (_api == null || _streaming) return;
-        var text = InputBox.Text?.Trim();
-        if (string.IsNullOrEmpty(text)) return;
+        var text = InputBox.Text?.Trim() ?? "";
+        var pending = _pendingAttachments.ToList();
+        if (string.IsNullOrEmpty(text) && pending.Count == 0) return;
         InputBox.Text = "";
-        DebugLog.Write("INFO", $"Send: agent={SelectedAgentId()} chars={text.Length} session={_sessionId ?? "-"}");
+        DebugLog.Write("INFO", $"Send: agent={SelectedAgentId()} chars={text.Length} files={pending.Count} session={_sessionId ?? "-"}");
         try
         {
             if (_sessionId == null)
             {
-                var created = await _api.PostAsync("/api/sessions", new { title = text.Length > 60 ? text[..60] : text, agent_id = SelectedAgentId() });
+                var titleSource = !string.IsNullOrWhiteSpace(text) ? text : pending[0].Name;
+                var title = titleSource.Length > 60 ? titleSource[..60] : titleSource;
+                var created = await _api.PostAsync("/api/sessions", new { title, agent_id = SelectedAgentId() });
                 var newId = S(created, "id");
                 if (string.IsNullOrWhiteSpace(newId))
                     throw new InvalidOperationException("runtime не вернул идентификатор сессии");
                 _sessionId = newId;
                 _draftChat = false;
-                ChatTitle.Text = text.Length > 60 ? text[..60] : text;
+                ChatTitle.Text = title;
                 await LoadSessionsAsync();
             }
-            AddMessageBubble("user", text);
+
+            var sentAttachments = new List<ChatAttachment>();
+            var messageForAgent = text;
+            if (pending.Count > 0)
+            {
+                SetStatus("Загрузка вложений…");
+                var uploaded = await _api.UploadFilesAsync(
+                    $"/api/sessions/{_sessionId}/attachments",
+                    pending.Select(p => p.Path).ToList());
+                if (uploaded.TryGetProperty("attachments", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in arr.EnumerateArray())
+                    {
+                        sentAttachments.Add(new ChatAttachment
+                        {
+                            Name = S(item, "name", "file"),
+                            Mime = S(item, "mime", "application/octet-stream"),
+                            Size = (long)Num(item, "size"),
+                            Path = S(item, "path")
+                        });
+                    }
+                }
+                if (sentAttachments.Count == 0)
+                    throw new InvalidOperationException("runtime не сохранил вложения");
+                messageForAgent = text + "\n\n" + BuildAttachmentBlock(sentAttachments);
+                DebugLog.Write("INFO", $"Attachments uploaded: {sentAttachments.Count}");
+            }
+
+            AddMessageBubble("user", text, sentAttachments);
             StartAssistantBubble();
             _approvalId = null;
             ApprovalPanel.IsVisible = false;
@@ -558,16 +629,18 @@ public partial class MainWindow : Window
             _streaming = true;
             SendButton.IsEnabled = false;
             StopButton.IsEnabled = true;
-            ComposerHint.Text = "Агент выполняется…";
-            var resp = await _api.PostAsync("/api/chat", new { session_id = _sessionId, agent_id = SelectedAgentId(), message = text });
+            ComposerHint.Text = pending.Count > 0 ? "Агент выполняется · вложения загружены" : "Агент выполняется…";
+            var resp = await _api.PostAsync("/api/chat", new { session_id = _sessionId, agent_id = SelectedAgentId(), message = messageForAgent });
             if (resp.TryGetProperty("task", out var task))
             {
                 _taskId = S(task, "id");
                 DebugLog.Write("INFO", $"Task started: {_taskId} session={_sessionId}");
-                TaskGoalText.Text = S(task, "goal", text);
+                var goal = SplitAttachments(S(task, "goal", text)).Body;
+                TaskGoalText.Text = Shorten(string.IsNullOrWhiteSpace(goal) ? text : goal, 240);
                 TopTaskText.Text = "task " + _taskId[..8];
                 UpdateTaskHeader(task);
             }
+            ClearPendingAttachments();
             await RefreshStateAsync();
         }
         catch (Exception ex)
@@ -616,6 +689,7 @@ public partial class MainWindow : Window
         _assistantRaw = "";
         _assistantText = null;
         _assistantBubble = null;
+        ClearPendingAttachments();
 
         _suppressSessionSelection = true;
         try { SessionsList.SelectedItem = null; }
@@ -717,22 +791,310 @@ public partial class MainWindow : Window
         ScrollToEnd();
     }
 
-    private void AddMessageBubble(string role, string text)
+    private void AddMessageBubble(string role, string text, IReadOnlyList<ChatAttachment>? attachments = null)
     {
         var isUser = role == "user";
+        var body = text;
+        var files = attachments != null ? attachments.ToList() : new List<ChatAttachment>();
+        if (attachments == null && isUser) (body, files) = SplitAttachments(text);
+
         var title = isUser ? "ВЫ" : role == "assistant" ? "DAVINCHI PREDATOR · AGENT" : role.ToUpperInvariant();
         var stack = new StackPanel { Spacing = 6 };
-        stack.Children.Add(MessageHeader(title, isUser ? "#60A5FA" : "#E11D2E", () => text));
-        if (role == "assistant")
-            stack.Children.Add(MarkdownRenderer.Build(text));
-        else
-            stack.Children.Add(new SelectableTextBlock { Text = text, TextWrapping = TextWrapping.Wrap, FontSize = 13, LineHeight = 20 });
+        stack.Children.Add(MessageHeader(title, isUser ? "#60A5FA" : "#E11D2E", () => body));
+        if (!string.IsNullOrWhiteSpace(body))
+        {
+            if (role == "assistant")
+                stack.Children.Add(MarkdownRenderer.Build(body));
+            else
+                stack.Children.Add(new SelectableTextBlock { Text = body, TextWrapping = TextWrapping.Wrap, FontSize = 13, LineHeight = 20 });
+        }
+        if (files.Count > 0)
+            stack.Children.Add(BuildAttachmentChips(files));
+
         var border = new Border { Classes = { "message" }, Child = stack, HorizontalAlignment = isUser ? HorizontalAlignment.Right : HorizontalAlignment.Stretch, MaxWidth = isUser ? 820 : double.PositiveInfinity };
         if (isUser) border.Classes.Add("user");
-        AttachCopyMenu(border, () => text);
+        var copyText = body + (files.Count > 0 ? "\n[вложения: " + string.Join(", ", files.Select(f => f.Name)) + "]" : "");
+        AttachCopyMenu(border, () => copyText);
         MessagesPanel.Children.Add(border);
-        _transcript.Add($"{title}:\n{text}");
+        _transcript.Add($"{title}:\n{copyText}");
         ScrollToEnd();
+    }
+
+    private static (string Body, List<ChatAttachment> Files) SplitAttachments(string content)
+    {
+        var files = new List<ChatAttachment>();
+        var start = content.IndexOf(AttachOpen, StringComparison.Ordinal);
+        if (start < 0) return (content, files);
+        var end = content.IndexOf(AttachClose, start, StringComparison.Ordinal);
+        if (end < 0) return (content, files);
+        var inner = content.Substring(start + AttachOpen.Length, end - start - AttachOpen.Length);
+        var arrStart = inner.IndexOf('[');
+        var arrEnd = inner.LastIndexOf(']');
+        if (arrStart >= 0 && arrEnd > arrStart)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(inner[arrStart..(arrEnd + 1)]);
+                foreach (var e in doc.RootElement.EnumerateArray())
+                {
+                    files.Add(new ChatAttachment
+                    {
+                        Name = S(e, "name", "file"),
+                        Mime = S(e, "mime", "application/octet-stream"),
+                        Size = (long)Num(e, "size"),
+                        Path = S(e, "path")
+                    });
+                }
+            }
+            catch { }
+        }
+        var body = (content[..start] + content[(end + AttachClose.Length)..]).Trim();
+        return (body, files);
+    }
+
+    private static string BuildAttachmentBlock(IReadOnlyList<ChatAttachment> files)
+    {
+        var payload = JsonSerializer.Serialize(files.Select(f => new
+        {
+            name = f.Name,
+            mime = f.Mime,
+            size = f.Size,
+            path = f.Path
+        }));
+        return $"{AttachOpen}\nПользователь приложил файлы. Открой их инструментами по путям ниже.\n{payload}\n{AttachClose}";
+    }
+
+    private static string AttachmentGlyph(ChatAttachment file)
+    {
+        if (file.Mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) return "🖼";
+        if (file.Mime.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)) return "🎵";
+        if (file.Mime.StartsWith("video/", StringComparison.OrdinalIgnoreCase)) return "🎬";
+        var ext = System.IO.Path.GetExtension(file.Name).ToLowerInvariant();
+        return ext switch
+        {
+            ".pdf" => "📕",
+            ".zip" or ".7z" or ".rar" => "📦",
+            ".doc" or ".docx" or ".txt" or ".md" => "📄",
+            ".xls" or ".xlsx" or ".csv" => "📊",
+            ".ppt" or ".pptx" => "📽",
+            ".json" or ".xml" or ".cs" or ".rs" or ".py" or ".js" or ".ps1" => "⚙",
+            _ => "📄"
+        };
+    }
+
+    private static string FormatSize(long bytes)
+    {
+        if (bytes <= 0) return "";
+        if (bytes >= 1024 * 1024) return $"{bytes / 1048576.0:0.0} МБ";
+        if (bytes >= 1024) return $"{bytes / 1024.0:0} КБ";
+        return $"{bytes} Б";
+    }
+
+    private Control BuildAttachmentChip(ChatAttachment file, Action? remove)
+    {
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto") };
+        grid.Children.Add(new TextBlock
+        {
+            Text = AttachmentGlyph(file),
+            FontSize = 12,
+            Margin = new Thickness(0, 0, 5, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        var title = new TextBlock
+        {
+            Text = Shorten(file.Name, 34),
+            FontSize = 10,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxWidth = 220
+        };
+        Grid.SetColumn(title, 1);
+        grid.Children.Add(title);
+        var size = new TextBlock
+        {
+            Text = FormatSize(file.Size),
+            FontSize = 9,
+            Foreground = Brush.Parse("#667085"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(6, 0, 0, 0)
+        };
+        Grid.SetColumn(size, 2);
+        grid.Children.Add(size);
+        if (remove != null)
+        {
+            var button = new Button
+            {
+                Content = "✕",
+                Classes = { "ghost" },
+                Width = 18,
+                Height = 18,
+                Padding = new Thickness(0),
+                FontSize = 9,
+                Margin = new Thickness(4, 0, 0, 0),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0)
+            };
+            button.Click += (_, _) => remove();
+            Grid.SetColumn(button, 3);
+            grid.Children.Add(button);
+        }
+        var chip = new Border { Classes = { "chip" }, Child = grid, Margin = new Thickness(0, 0, 6, 4) };
+        ToolTip.SetTip(chip, file.Path);
+        return chip;
+    }
+
+    private Control BuildAttachmentChips(IReadOnlyList<ChatAttachment> files)
+    {
+        var panel = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
+        foreach (var file in files)
+            panel.Children.Add(BuildAttachmentChip(file, null));
+        return panel;
+    }
+
+    private void RenderAttachmentTray()
+    {
+        AttachmentTray.Children.Clear();
+        AttachmentTray.IsVisible = _pendingAttachments.Count > 0;
+        foreach (var file in _pendingAttachments.ToList())
+        {
+            var item = file;
+            AttachmentTray.Children.Add(BuildAttachmentChip(item, () =>
+            {
+                _pendingAttachments.Remove(item);
+                if (item.Temporary) { try { File.Delete(item.Path); } catch { } }
+                RenderAttachmentTray();
+            }));
+        }
+    }
+
+    private void AddAttachmentPaths(IEnumerable<string?> paths)
+    {
+        var added = 0;
+        foreach (var raw in paths)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            if (_pendingAttachments.Count >= 10)
+            {
+                SetStatus("Можно прикрепить не больше 10 файлов.");
+                break;
+            }
+            var path = raw!;
+            if (_pendingAttachments.Any(a => string.Equals(a.Path, path, StringComparison.OrdinalIgnoreCase))) continue;
+            try
+            {
+                var info = new FileInfo(path);
+                if (!info.Exists) continue;
+                if (info.Length > 64L * 1024 * 1024)
+                {
+                    SetStatus($"Файл {info.Name} больше 64 МБ.");
+                    continue;
+                }
+                _pendingAttachments.Add(new ChatAttachment
+                {
+                    Name = info.Name,
+                    Path = info.FullName,
+                    Size = info.Length,
+                    Mime = ApiClient.GuessMime(info.Name)
+                });
+                added++;
+            }
+            catch (Exception ex) { SetStatus("Не удалось прикрепить файл: " + ex.Message); }
+        }
+        RenderAttachmentTray();
+        if (added > 0) SetStatus($"Вложений в очереди: {_pendingAttachments.Count}.");
+    }
+
+    private void ClearPendingAttachments()
+    {
+        foreach (var file in _pendingAttachments.Where(f => f.Temporary))
+        {
+            try { File.Delete(file.Path); } catch { }
+        }
+        _pendingAttachments.Clear();
+        RenderAttachmentTray();
+    }
+
+    private async void OnAttachClick(object? sender, RoutedEventArgs e)
+    {
+        DebugLog.Write("INFO", "Attach picker: opening");
+        try
+        {
+            var top = TopLevel.GetTopLevel(this);
+            if (top == null) { DebugLog.Write("ERROR", "Attach picker: no TopLevel"); return; }
+            var files = await top.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "Прикрепить файлы",
+                AllowMultiple = true
+            });
+            DebugLog.Write("INFO", $"Attach picker: {files.Count} files selected");
+            AddAttachmentPaths(files.Select(f => f.TryGetLocalPath()));
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("ERROR", "Attach picker failed", ex);
+            SetStatus("Не удалось выбрать файл: " + ex.Message);
+        }
+    }
+
+    private void OnComposerDragOver(object? sender, DragEventArgs e)
+    {
+        e.DragEffects = e.DataTransfer.Contains(DataFormat.File) ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Handled = true;
+    }
+
+    private void OnComposerDrop(object? sender, DragEventArgs e)
+    {
+        try
+        {
+            var files = e.DataTransfer.TryGetFiles();
+            if (files == null || files.Length == 0) return;
+            AddAttachmentPaths(files.Select(f => f.TryGetLocalPath()));
+            SetStatus("Файлы прикреплены.");
+        }
+        catch (Exception ex) { SetStatus("Не удалось принять файл: " + ex.Message); }
+        e.Handled = true;
+    }
+
+    private async Task<bool> TryAttachClipboardAsync()
+    {
+        var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+        if (clipboard == null) return false;
+
+        try
+        {
+            var files = await clipboard.TryGetFilesAsync();
+            if (files != null && files.Any())
+            {
+                var paths = files.Select(f => f.TryGetLocalPath()).Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+                if (paths.Count > 0)
+                {
+                    AddAttachmentPaths(paths);
+                    return true;
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            var bitmap = await clipboard.TryGetBitmapAsync();
+            if (bitmap != null)
+            {
+                var temp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"davinci-paste-{Guid.NewGuid():N}.png");
+                bitmap.Save(temp);
+                AddAttachmentPaths(new[] { temp });
+                var added = _pendingAttachments.LastOrDefault();
+                if (added != null)
+                {
+                    added.Temporary = true;
+                    added.Name = "clipboard.png";
+                }
+                RenderAttachmentTray();
+                return true;
+            }
+        }
+        catch { }
+        return false;
     }
 
     private void AddSystemBubble(string text)
@@ -1343,7 +1705,8 @@ public partial class MainWindow : Window
                         if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("plan", out var plan)) RenderPlan(plan);
                         break;
                     case "task.created":
-                        TaskGoalText.Text = Shorten(S(data, "goal", "Задача"), 240);
+                        var restoredGoal = SplitAttachments(S(data, "goal", "Задача")).Body;
+                        TaskGoalText.Text = Shorten(string.IsNullOrWhiteSpace(restoredGoal) ? "Задача" : restoredGoal, 240);
                         AddActionNote($"{at}  ▶ задача запущена", "#7C8AA0");
                         break;
                     case "task.completed":
@@ -1425,7 +1788,8 @@ public partial class MainWindow : Window
 
     private void UpdateTaskHeader(JsonElement task)
     {
-        TaskGoalText.Text = S(task, "goal", TaskGoalText.Text ?? "");
+        var goal = SplitAttachments(S(task, "goal", TaskGoalText.Text ?? "")).Body;
+        TaskGoalText.Text = Shorten(string.IsNullOrWhiteSpace(goal) ? TaskGoalText.Text ?? "" : goal, 240);
         var status = S(task, "status");
         if (!string.IsNullOrEmpty(status)
             && !(status == "CREATED"
