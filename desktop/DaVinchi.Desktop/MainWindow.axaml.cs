@@ -1,0 +1,1346 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Threading;
+using DaVinchi.Desktop.Services;
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace DaVinchi.Desktop;
+
+public partial class MainWindow : Window
+{
+    private readonly BackendManager _backend = new();
+    private ApiClient? _api;
+    private readonly CancellationTokenSource _cts = new();
+    private string? _sessionId;
+    private string? _taskId;
+    private string? _approvalId;
+    private SelectableTextBlock? _assistantText;
+    private Border? _assistantBubble;
+    private readonly Dictionary<string, TextBlock> _toolCards = new();
+    private readonly List<JsonElement> _tasks = new();
+    private readonly List<JsonElement> _memories = new();
+    private readonly List<JsonElement> _mcpServers = new();
+    private readonly List<JsonElement> _providers = new();
+    private string _language = "ru";
+    private bool _streaming;
+    private TrayIcon? _tray;
+    private DispatcherTimer? _hotkeyTimer;
+    private bool _pttActive;
+    private bool _exiting;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        Loaded += OnLoaded;
+        Closing += OnClosing;
+        AgentCombo.SelectionChanged += (_, _) => UpdateModelBadge();
+        InitializeTray();
+        InitializePushToTalk();
+    }
+
+    private void InitializeTray()
+    {
+        try
+        {
+            using var stream = Avalonia.Platform.AssetLoader.Open(new Uri("avares://DaVinchi.Desktop/Assets/app.ico"));
+            _tray = new TrayIcon
+            {
+                Icon = new WindowIcon(stream),
+                ToolTipText = "DaVinchi Dictator — AI Harness",
+                IsVisible = true,
+            };
+            var menu = new NativeMenu();
+            var open = new NativeMenuItem("Открыть DaVinchi Dictator");
+            open.Click += (_, _) => ShowMainWindow();
+            var quit = new NativeMenuItem("Выход");
+            quit.Click += (_, _) => ExitApplication();
+            menu.Add(open);
+            menu.Add(new NativeMenuItemSeparator());
+            menu.Add(quit);
+            _tray.Menu = menu;
+            _tray.Clicked += (_, _) => ShowMainWindow();
+            TrayIcon.SetIcons(Application.Current!, new TrayIcons { _tray });
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine("tray init failed: " + ex);
+        }
+    }
+
+    private void ShowMainWindow()
+    {
+        Show();
+        WindowState = WindowState.Normal;
+        Activate();
+    }
+
+    private void ExitApplication()
+    {
+        _exiting = true;
+        _cts.Cancel();
+        _backend.StopIfStarted();
+        Close();
+    }
+
+    private void OnClosing(object? sender, WindowClosingEventArgs e)
+    {
+        if (_exiting) return;
+        if (_tray == null)
+        {
+            _exiting = true;
+            _cts.Cancel();
+            _backend.StopIfStarted();
+            return;
+        }
+        e.Cancel = true;
+        Hide();
+        _tray.ToolTipText = "DaVinchi Dictator работает в фоне. " + TopTaskText.Text;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+
+    private void InitializePushToTalk()
+    {
+        _hotkeyTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(70) };
+        _hotkeyTimer.Tick += async (_, _) =>
+        {
+            if (_api == null) return;
+            var ctrl = (GetAsyncKeyState(0x11) & 0x8000) != 0;
+            var alt = (GetAsyncKeyState(0x12) & 0x8000) != 0;
+            var space = (GetAsyncKeyState(0x20) & 0x8000) != 0;
+            var pressed = ctrl && alt && space;
+            if (pressed && !_pttActive)
+            {
+                _pttActive = true;
+                try { await _api.PostAsync("/api/voice/start", new { }); VoiceStatusText.Text = "● PTT: запись…"; VoiceStatusText.Foreground = Brush.Parse("#F87171"); }
+                catch (Exception ex) { SetStatus("PTT: " + ex.Message); }
+            }
+            else if (!pressed && _pttActive)
+            {
+                _pttActive = false;
+                try
+                {
+                    VoiceStatusText.Text = "Распознавание…";
+                    var r = await _api.PostAsync("/api/voice/stop", new { });
+                    var text = S(r, "text");
+                    VoiceTranscript.Text = text;
+                    VoiceStatusText.Text = "Готово";
+                    if (!string.IsNullOrWhiteSpace(text)) { InputBox.Text = text; ShowMainWindow(); }
+                }
+                catch (Exception ex) { VoiceStatusText.Text = "PTT: " + ex.Message; }
+            }
+        };
+        _hotkeyTimer.Start();
+    }
+
+    private async void OnLoaded(object? sender, RoutedEventArgs e)
+    {
+        SetStatus("Запуск runtime…");
+        var ok = await _backend.EnsureAsync(_cts.Token);
+        if (!ok)
+        {
+            SetStatus(_backend.LastError);
+            ConnectionText.Text = "runtime недоступен";
+            HealthDot.Fill = Brush.Parse("#E11D2E");
+            return;
+        }
+        _api = new ApiClient(_backend.BaseUrl, _backend.Token);
+        SettingsApiText.Text = $"API: {_backend.BaseUrl} (loopback)";
+        SettingsConfigText.Text = $"Конфигурация: {_backend.ConfigPath}";
+        SettingsWorkspaceBox.Text = _backend.Workspace;
+        ConnectionText.Text = "runtime online";
+        HealthDot.Fill = Brush.Parse("#34D399");
+        SidebarStatus.Text = "runtime: online";
+        try
+        {
+            await LoadAgentsAsync();
+            await LoadSessionsAsync();
+            await LoadTasksAsync();
+            await RefreshStateAsync();
+            await LoadLogAsync();
+            _ = StreamEventsAsync();
+            SetStatus("Готово. Опишите задачу агенту.");
+        }
+        catch (Exception ex)
+        {
+            SetStatus("Ошибка инициализации: " + ex.Message);
+        }
+    }
+
+    private async Task StreamEventsAsync()
+    {
+        if (_api == null) return;
+        try
+        {
+            await foreach (var ev in _api.StreamAsync("/api/events", _cts.Token))
+            {
+                await Dispatcher.UIThread.InvokeAsync(() => HandleEvent(ev));
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            await Dispatcher.UIThread.InvokeAsync(() => SetStatus("Поток событий остановлен: " + ex.Message));
+        }
+    }
+
+    private void HandleEvent(SseEvent ev)
+    {
+        var envelope = ev.Data;
+        var data = envelope.ValueKind == JsonValueKind.Object && envelope.TryGetProperty("data", out var inner) ? inner : envelope;
+        var taskId = envelope.ValueKind == JsonValueKind.Object && envelope.TryGetProperty("task_id", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
+        if (ev.Kind is not ("message.delta" or "task.usage" or "context.usage"))
+            AddLogLine($"{DateTime.Now:HH:mm:ss}  {ev.Kind}  {Shorten(data.ToString(), 220)}");
+        if (taskId != null && _taskId != null && taskId != _taskId) return;
+
+        switch (ev.Kind)
+        {
+            case "message.delta":
+                if (data.TryGetProperty("kind", out var k) && k.GetString() == "text")
+                    AppendAssistant(S(data, "delta"));
+                break;
+            case "message.completed":
+                if (data.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String)
+                    SetAssistantText(c.GetString() ?? "");
+                break;
+            case "tool.started":
+                AddToolCard(S(data, "call_id"), S(data, "tool"), data.TryGetProperty("arguments", out var a) ? a.ToString() : "", false);
+                break;
+            case "tool.finished":
+                UpdateToolCard(S(data, "call_id"), S(data, "output"), data.TryGetProperty("is_error", out var ie) && ie.ValueKind == JsonValueKind.True, data.TryGetProperty("latency_ms", out var lm) ? lm.GetInt64() : 0);
+                break;
+            case "task.plan":
+                RenderPlan(data.TryGetProperty("plan", out var pl) ? pl : default);
+                break;
+            case "task.usage":
+                UpdateUsage(data);
+                break;
+            case "context.usage":
+                if (data.TryGetProperty("report", out var rep)) UpdateContext(rep);
+                break;
+            case "approval.requested":
+                _approvalId = S(data, "approval_id");
+                ApprovalText.Text = $"Инструмент: {S(data, "tool")}\n{S(data, "reason")}\nАргументы: {Shorten(data.TryGetProperty("arguments", out var ar) ? ar.ToString() : "", 500)}";
+                ApprovalPanel.IsVisible = true;
+                break;
+            case "task.status":
+                SetTaskStatus(S(data, "status"));
+                break;
+            case "task.completed":
+                SetTaskStatus("COMPLETED");
+                SetAssistantText(S(data, "result"));
+                FinishStreaming();
+                _ = LoadTasksAsync();
+                _ = LoadSessionsAsync();
+                _ = RefreshStateAsync();
+                break;
+            case "task.failed":
+                SetTaskStatus("FAILED");
+                AddSystemBubble("Ошибка: " + S(data, "error"));
+                FinishStreaming();
+                break;
+            case "task.blocked":
+                SetTaskStatus("BLOCKED");
+                AddSystemBubble("Задача заблокирована: " + S(data, "reason"));
+                FinishStreaming();
+                break;
+            case "task.cancelled":
+                SetTaskStatus("CANCELLED");
+                AddSystemBubble("Задача остановлена пользователем.");
+                FinishStreaming();
+                break;
+            case "task.recovered":
+                AddSystemBubble("Задача восстановлена после перезапуска и поставлена на паузу.");
+                break;
+            case "system.notify":
+                AddLogLine($"NOTIFY: {S(data, "title")} — {S(data, "message")}");
+                break;
+        }
+    }
+
+    // ---------------- sessions and chat ----------------
+
+    private async Task LoadSessionsAsync()
+    {
+        if (_api == null) return;
+        var arr = await _api.GetAsync("/api/sessions");
+        SessionsList.Items.Clear();
+        if (arr.ValueKind != JsonValueKind.Array) return;
+        foreach (var s in arr.EnumerateArray())
+        {
+            var item = new ListBoxItem
+            {
+                Tag = S(s, "id"),
+                Content = new StackPanel
+                {
+                    Spacing = 2,
+                    Children =
+                    {
+                        new TextBlock { Text = S(s, "title", "Без названия"), FontSize = 12, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis },
+                        new TextBlock { Text = S(s, "updated_at", "").Replace("T", " ").Take(16).ToString(), FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
+                    }
+                }
+            };
+            SessionsList.Items.Add(item);
+        }
+        if (SessionsList.Items.Count > 0 && _sessionId == null)
+            SessionsList.SelectedIndex = 0;
+    }
+
+    private async void OnSessionSelected(object? sender, SelectionChangedEventArgs e)
+    {
+        if (SessionsList.SelectedItem is not ListBoxItem item || item.Tag is not string id) return;
+        if (_streaming) return;
+        await OpenSessionAsync(id);
+    }
+
+    private async Task OpenSessionAsync(string id)
+    {
+        if (_api == null) return;
+        _sessionId = id;
+        var detail = await _api.GetAsync($"/api/sessions/{id}");
+        if (detail.TryGetProperty("session", out var session))
+        {
+            ChatTitle.Text = S(session, "title", "Диалог");
+            var agentId = S(session, "agent_id", "orchestrator");
+            SelectComboByTag(AgentCombo, agentId);
+            UpdateModelBadge();
+        }
+        MessagesPanel.Children.Clear();
+        _assistantText = null;
+        _assistantBubble = null;
+        if (detail.TryGetProperty("messages", out var messages) && messages.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var m in messages.EnumerateArray())
+            {
+                var role = S(m, "role");
+                var content = S(m, "content");
+                if (role == "tool")
+                    AddToolResultBubble(S(m, "name", "tool"), content);
+                else
+                    AddMessageBubble(role, content);
+            }
+        }
+        ScrollToEnd();
+    }
+
+    private async void OnSendClick(object? sender, RoutedEventArgs e) => await SendAsync();
+    private async void OnInputKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && e.KeyModifiers.HasFlag(KeyModifiers.Control))
+        {
+            e.Handled = true;
+            await SendAsync();
+        }
+    }
+
+    private async Task SendAsync()
+    {
+        if (_api == null || _streaming) return;
+        var text = InputBox.Text?.Trim();
+        if (string.IsNullOrEmpty(text)) return;
+        InputBox.Text = "";
+        try
+        {
+            if (_sessionId == null)
+            {
+                var created = await _api.PostAsync("/api/sessions", new { title = text.Length > 60 ? text[..60] : text, agent_id = SelectedAgentId() });
+                _sessionId = S(created, "id");
+                ChatTitle.Text = text.Length > 60 ? text[..60] : text;
+                await LoadSessionsAsync();
+            }
+            AddMessageBubble("user", text);
+            StartAssistantBubble();
+            _approvalId = null;
+            ApprovalPanel.IsVisible = false;
+            PlanList.Children.Clear();
+            ToolLog.Children.Clear();
+            _toolCards.Clear();
+            SetTaskStatus("PLANNING");
+            _streaming = true;
+            SendButton.IsEnabled = false;
+            StopButton.IsEnabled = true;
+            ComposerHint.Text = "Агент выполняется…";
+            var resp = await _api.PostAsync("/api/chat", new { session_id = _sessionId, agent_id = SelectedAgentId(), message = text });
+            if (resp.TryGetProperty("task", out var task))
+            {
+                _taskId = S(task, "id");
+                TaskGoalText.Text = S(task, "goal", text);
+                TopTaskText.Text = "task " + _taskId[..8];
+                UpdateTaskHeader(task);
+            }
+            await RefreshStateAsync();
+        }
+        catch (Exception ex)
+        {
+            SetStatus("Не удалось отправить: " + ex.Message);
+            AddSystemBubble("Ошибка отправки: " + ex.Message);
+            FinishStreaming();
+        }
+    }
+
+    private string SelectedAgentId()
+    {
+        if (AgentCombo.SelectedItem is ComboBoxItem c && c.Tag is string id) return id;
+        return "orchestrator";
+    }
+
+    private void OnNewChatClick(object? sender, RoutedEventArgs e)
+    {
+        _sessionId = null;
+        _taskId = null;
+        MessagesPanel.Children.Clear();
+        _assistantText = null;
+        _assistantBubble = null;
+        ChatTitle.Text = "Новый диалог";
+        ChatSubtitle.Text = "Агентный runtime · планирование · инструменты · проверка";
+        PlanList.Children.Clear();
+        ToolLog.Children.Clear();
+        _toolCards.Clear();
+        TaskGoalText.Text = "Нет активной задачи";
+        SetTaskStatus("IDLE");
+        ApprovalPanel.IsVisible = false;
+        InputBox.Focus();
+        ShowChat();
+    }
+
+    private void StartAssistantBubble()
+    {
+        _assistantText = new SelectableTextBlock { Text = "", TextWrapping = TextWrapping.Wrap, FontSize = 13, LineHeight = 20 };
+        var stack = new StackPanel { Spacing = 6 };
+        stack.Children.Add(new TextBlock { Text = "DAVINCHI · AGENT", FontSize = 10, FontWeight = FontWeight.SemiBold, Foreground = Brush.Parse("#E11D2E") });
+        stack.Children.Add(_assistantText);
+        _assistantBubble = new Border { Classes = { "message" }, Child = stack };
+        MessagesPanel.Children.Add(_assistantBubble);
+        ScrollToEnd();
+    }
+
+    private void AppendAssistant(string delta)
+    {
+        if (string.IsNullOrEmpty(delta)) return;
+        if (_assistantText == null) StartAssistantBubble();
+        _assistantText!.Text = (_assistantText.Text ?? "") + delta;
+        ScrollToEnd();
+    }
+
+    private void SetAssistantText(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+        if (_assistantBubble == null) StartAssistantBubble();
+        var stack = new StackPanel { Spacing = 6 };
+        stack.Children.Add(new TextBlock { Text = "DAVINCHI · AGENT", FontSize = 10, FontWeight = FontWeight.SemiBold, Foreground = Brush.Parse("#E11D2E") });
+        stack.Children.Add(MarkdownRenderer.Build(text));
+        _assistantBubble!.Child = stack;
+        ScrollToEnd();
+    }
+
+    private void AddMessageBubble(string role, string text)
+    {
+        var isUser = role == "user";
+        var stack = new StackPanel { Spacing = 6 };
+        stack.Children.Add(new TextBlock
+        {
+            Text = isUser ? "ВЫ" : role == "assistant" ? "DAVINCHI · AGENT" : role.ToUpperInvariant(),
+            FontSize = 10,
+            FontWeight = FontWeight.SemiBold,
+            Foreground = isUser ? Brush.Parse("#60A5FA") : Brush.Parse("#E11D2E")
+        });
+        if (role == "assistant")
+            stack.Children.Add(MarkdownRenderer.Build(text));
+        else
+            stack.Children.Add(new SelectableTextBlock { Text = text, TextWrapping = TextWrapping.Wrap, FontSize = 13, LineHeight = 20 });
+        var border = new Border { Classes = { "message" }, Child = stack, HorizontalAlignment = isUser ? HorizontalAlignment.Right : HorizontalAlignment.Stretch, MaxWidth = isUser ? 820 : double.PositiveInfinity };
+        if (isUser) border.Classes.Add("user");
+        MessagesPanel.Children.Add(border);
+        ScrollToEnd();
+    }
+
+    private void AddSystemBubble(string text)
+    {
+        var border = new Border
+        {
+            Background = Brush.Parse("#17120F"),
+            BorderBrush = Brush.Parse("#4A3520"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(12, 8),
+            Margin = new Thickness(0, 0, 0, 8),
+            Child = new SelectableTextBlock { Text = text, TextWrapping = TextWrapping.Wrap, FontSize = 12, Foreground = Brush.Parse("#F5C48B") }
+        };
+        MessagesPanel.Children.Add(border);
+        ScrollToEnd();
+    }
+
+    private void AddToolResultBubble(string name, string text)
+    {
+        var card = new Border
+        {
+            Classes = { "toolcard" },
+            Child = new StackPanel
+            {
+                Spacing = 4,
+                Children =
+                {
+                    new TextBlock { Text = "TOOL · " + name, FontSize = 10, FontWeight = FontWeight.SemiBold, Foreground = Brush.Parse("#60A5FA") },
+                    new SelectableTextBlock { Text = Shorten(text, 3000), TextWrapping = TextWrapping.Wrap, FontSize = 11, Foreground = Brush.Parse("#AEB8C8") }
+                }
+            }
+        };
+        MessagesPanel.Children.Add(card);
+    }
+
+    private void AddToolCard(string callId, string tool, string args, bool isError)
+    {
+        var body = new SelectableTextBlock { Text = "выполняется…", TextWrapping = TextWrapping.Wrap, FontSize = 11, Foreground = Brush.Parse("#8D97AA") };
+        var card = new Border
+        {
+            Classes = { "toolcard" },
+            Child = new StackPanel
+            {
+                Spacing = 4,
+                Children =
+                {
+                    new TextBlock { Text = "TOOL · " + tool + (isError ? " · ERROR" : ""), FontSize = 10, FontWeight = FontWeight.SemiBold, Foreground = isError ? Brush.Parse("#F87171") : Brush.Parse("#60A5FA") },
+                    new TextBlock { Text = Shorten(args, 240), FontSize = 10, Foreground = Brush.Parse("#667085"), TextWrapping = TextWrapping.Wrap },
+                    body
+                }
+            }
+        };
+        ToolLog.Children.Add(card);
+        if (!string.IsNullOrEmpty(callId)) _toolCards[callId] = body;
+        ScrollTaskPanel();
+    }
+
+    private void UpdateToolCard(string callId, string output, bool isError, long latency)
+    {
+        if (string.IsNullOrEmpty(callId) || !_toolCards.TryGetValue(callId, out var tb)) return;
+        tb.Text = Shorten(output, 2400) + (latency > 0 ? $"\n({latency} ms)" : "");
+        tb.Foreground = isError ? Brush.Parse("#F87171") : Brush.Parse("#A7F3D0");
+    }
+
+    private void FinishStreaming()
+    {
+        _streaming = false;
+        SendButton.IsEnabled = true;
+        StopButton.IsEnabled = false;
+        ComposerHint.Text = "Разрешённый workspace; действия вне него требуют подтверждения.";
+    }
+
+    private void SetTaskStatus(string status)
+    {
+        TaskStatusText.Text = status;
+        TaskStatusText.Foreground = status switch
+        {
+            "COMPLETED" => Brush.Parse("#34D399"),
+            "RUNNING" or "PLANNING" or "VERIFYING" => Brush.Parse("#60A5FA"),
+            "WAITING_APPROVAL" => Brush.Parse("#F59E0B"),
+            "BLOCKED" or "FAILED" or "CANCELLED" => Brush.Parse("#F87171"),
+            _ => Brush.Parse("#8D97AA")
+        };
+        TopTaskText.Text = status == "IDLE" ? "" : "статус: " + status;
+        if (status is "COMPLETED" or "FAILED" or "BLOCKED" or "CANCELLED") FinishStreaming();
+    }
+
+    private void UpdateTaskHeader(JsonElement task)
+    {
+        TaskGoalText.Text = S(task, "goal", TaskGoalText.Text ?? "");
+        var status = S(task, "status");
+        if (!string.IsNullOrEmpty(status)) SetTaskStatus(status);
+        if (task.TryGetProperty("plan", out var plan)) RenderPlan(plan);
+        if (task.TryGetProperty("input_tokens", out var it) && task.TryGetProperty("output_tokens", out var ot))
+            MetricTokens.Text = $"{it.GetInt64()} / {ot.GetInt64()}";
+    }
+
+    private void RenderPlan(JsonElement plan)
+    {
+        PlanList.Children.Clear();
+        if (plan.ValueKind != JsonValueKind.Array) return;
+        foreach (var step in plan.EnumerateArray())
+        {
+            var status = S(step, "status");
+            var icon = status switch
+            {
+                "completed" => "✓",
+                "in_progress" => "◐",
+                "failed" => "✕",
+                "skipped" => "–",
+                _ => "○"
+            };
+            var color = status switch
+            {
+                "completed" => "#34D399",
+                "in_progress" => "#60A5FA",
+                "failed" => "#F87171",
+                _ => "#667085"
+            };
+            PlanList.Children.Add(new TextBlock
+            {
+                Text = $"{icon}  {S(step, "title")}",
+                FontSize = 12,
+                Foreground = Brush.Parse(color),
+                TextWrapping = TextWrapping.Wrap
+            });
+        }
+    }
+
+    private void UpdateUsage(JsonElement data)
+    {
+        if (data.TryGetProperty("ttft_ms", out var ttft) && ttft.ValueKind == JsonValueKind.Number)
+            MetricTtft.Text = ttft.GetInt64() + " ms";
+        if (data.TryGetProperty("tokens_per_sec", out var tps) && tps.ValueKind == JsonValueKind.Number)
+            MetricTps.Text = tps.GetDouble().ToString("0.0");
+        if (data.TryGetProperty("total_input", out var ti) && data.TryGetProperty("total_output", out var to))
+            MetricTokens.Text = $"{ti.GetInt64()} / {to.GetInt64()}";
+    }
+
+    private void UpdateContext(JsonElement report)
+    {
+        if (report.TryGetProperty("used_ratio", out var ratio) && ratio.ValueKind == JsonValueKind.Number)
+        {
+            var pct = Math.Clamp(ratio.GetDouble() * 100.0, 0, 100);
+            ContextBar.Value = pct;
+            ContextText.Text = $"{pct:0}%";
+        }
+        if (report.TryGetProperty("total_tokens", out var total) && report.TryGetProperty("budget", out var budget))
+            ContextText.Text = $"{total.GetInt64():N0} / {budget.GetInt64():N0}";
+    }
+
+    private void OnStopClick(object? sender, RoutedEventArgs e) => _ = StopTaskAsync();
+    private async Task StopTaskAsync()
+    {
+        if (_api == null || _taskId == null) return;
+        try { await _api.PostAsync($"/api/tasks/{_taskId}/cancel", new { }); SetStatus("Запрошена остановка задачи."); }
+        catch (Exception ex) { SetStatus("Остановка: " + ex.Message); }
+    }
+
+    private void OnPauseClick(object? sender, RoutedEventArgs e) => _ = PauseAsync();
+    private async Task PauseAsync()
+    {
+        if (_api == null || _taskId == null) return;
+        try { await _api.PostAsync($"/api/tasks/{_taskId}/pause", new { }); SetStatus("Задача поставлена на паузу."); }
+        catch (Exception ex) { SetStatus("Пауза: " + ex.Message); }
+    }
+
+    private void OnResumeClick(object? sender, RoutedEventArgs e) => _ = ResumeAsync();
+    private async Task ResumeAsync()
+    {
+        if (_api == null || _taskId == null) return;
+        try { await _api.PostAsync($"/api/tasks/{_taskId}/resume", new { }); SetStatus("Задача продолжена."); SetTaskStatus("RUNNING"); }
+        catch (Exception ex) { SetStatus("Продолжение: " + ex.Message); }
+    }
+
+    private void ShowChat()
+    {
+        ChatPanel.IsVisible = true;
+        SectionPanel.IsVisible = false;
+        SetNavActive(NavChat);
+    }
+
+    private void ShowSection(string key)
+    {
+        ChatPanel.IsVisible = false;
+        SectionPanel.IsVisible = true;
+        var index = key switch
+        {
+            "tasks" => 0, "memory" => 1, "mcp" => 2, "tools" => 3, "agents" => 4,
+            "providers" => 5, "voice" => 6, "monitor" => 7, "log" => 8, "settings" => 9, _ => 0
+        };
+        SectionTabs.SelectedIndex = index;
+        SetNavActive(key switch
+        {
+            "tasks" => NavTasks, "memory" => NavMemory, "mcp" => NavMcp, "tools" => NavTools,
+            "agents" => NavAgents, "providers" => NavProviders, "voice" => NavVoice,
+            "monitor" => NavMonitor, "log" => NavLog, "settings" => NavSettings, _ => NavChat
+        });
+        _ = OnSectionShownAsync(index);
+    }
+
+    private void SetNavActive(Button active)
+    {
+        foreach (var b in new[] { NavChat, NavTasks, NavMemory, NavMcp, NavTools, NavAgents, NavProviders, NavVoice, NavMonitor, NavLog, NavSettings })
+            b.Classes.Remove("active");
+        active.Classes.Add("active");
+    }
+
+    private void OnNavClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not Button b || b.Tag is not string key) return;
+        if (key == "chat") { ShowChat(); return; }
+        ShowSection(key);
+    }
+
+    private async void OnSectionTabChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (SectionPanel is null || SectionTabs is null || SectionTitle is null) return;
+        if (!SectionPanel.IsVisible) return;
+        await OnSectionShownAsync(SectionTabs.SelectedIndex);
+    }
+
+    private async Task OnSectionShownAsync(int index)
+    {
+        SectionTitle.Text = index switch
+        {
+            0 => "Активные задачи", 1 => "Долговременная память", 2 => "MCP-серверы",
+            3 => "Инструменты", 4 => "Агенты", 5 => "LLM-провайдеры", 6 => "Голосовое управление",
+            7 => "Системный мониторинг", 8 => "Журнал событий", 9 => "Настройки", _ => "Раздел"
+        };
+        SectionSubtitle.Text = index switch
+        {
+            0 => "Состояние, план, отмена и продолжение задач",
+            1 => "FTS + семантический поиск, доверие и происхождение",
+            2 => "STDIO, Streamable HTTP и SSE",
+            3 => "Схемы, политика разрешений и источники",
+            4 => "Профили, модели и лимиты",
+            5 => "OpenAI-compatible, Anthropic, Ollama, llama.cpp",
+            6 => "Запись, VAD и распознавание Whisper",
+            7 => "RAM, VRAM, CPU/GPU, TTFT и tokens/sec",
+            8 => "События runtime и аудит действий",
+            9 => "Workspace, язык и подключение",
+            _ => ""
+        };
+        try
+        {
+            switch (index)
+            {
+                case 0: await LoadTasksAsync(); break;
+                case 1: await LoadMemoryAsync(); break;
+                case 2: await LoadMcpAsync(); break;
+                case 3: await LoadToolsAsync(); break;
+                case 4: await LoadAgentsAsync(); break;
+                case 5: await LoadProvidersAsync(); break;
+                case 6: await LoadVoiceStatusAsync(); break;
+                case 7: await RefreshStateAsync(); break;
+                case 8: await LoadLogAsync(); break;
+                case 9: await LoadConfigAsync(); break;
+            }
+        }
+        catch (Exception ex) { SetStatus(ex.Message); }
+    }
+
+    private void OnOpenTaskClick(object? sender, RoutedEventArgs e)
+    {
+        if (_taskId != null) ShowSection("tasks");
+    }
+
+    // ---------------- tasks ----------------
+
+    private async Task LoadTasksAsync()
+    {
+        if (_api == null) return;
+        var arr = await _api.GetAsync("/api/tasks");
+        _tasks.Clear();
+        TaskList.Items.Clear();
+        if (arr.ValueKind != JsonValueKind.Array) return;
+        foreach (var t in arr.EnumerateArray())
+        {
+            _tasks.Add(t.Clone());
+            TaskList.Items.Add(new ListBoxItem
+            {
+                Tag = S(t, "id"),
+                Content = new StackPanel
+                {
+                    Spacing = 3,
+                    Children =
+                    {
+                        new TextBlock { Text = S(t, "goal"), FontSize = 12, TextWrapping = TextWrapping.Wrap, MaxHeight = 40, TextTrimming = TextTrimming.CharacterEllipsis },
+                        new TextBlock { Text = S(t, "status") + " · " + S(t, "agent_id"), FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
+                    }
+                }
+            });
+        }
+        if (TaskList.Items.Count > 0 && TaskList.SelectedIndex < 0)
+            TaskList.SelectedIndex = 0;
+        TaskListHint.Text = $"{_tasks.Count} задач";
+    }
+
+    private async void OnTaskSelected(object? sender, SelectionChangedEventArgs e)
+    {
+        if (TaskList.SelectedItem is not ListBoxItem item || item.Tag is not string id || _api == null) return;
+        try
+        {
+            var detail = await _api.GetAsync($"/api/tasks/{id}");
+            if (detail.TryGetProperty("task", out var task))
+            {
+                TaskDetailText.Text = JsonSerializer.Serialize(task, new JsonSerializerOptions { WriteIndented = true });
+                UpdateTaskHeader(task);
+            }
+        }
+        catch (Exception ex) { TaskDetailText.Text = ex.Message; }
+    }
+
+    private async void OnOpenTaskClickDetail(object? sender, RoutedEventArgs e) { await Task.CompletedTask; }
+
+    private void OnCancelTaskClick(object? sender, RoutedEventArgs e) => _ = StopSelectedTaskAsync("/cancel");
+    private void OnPauseTaskClick(object? sender, RoutedEventArgs e) => _ = StopSelectedTaskAsync("/pause");
+    private void OnResumeTaskClick(object? sender, RoutedEventArgs e) => _ = StopSelectedTaskAsync("/resume");
+
+    private async Task StopSelectedTaskAsync(string action)
+    {
+        if (_api == null || TaskList.SelectedItem is not ListBoxItem item || item.Tag is not string id) return;
+        try
+        {
+            await _api.PostAsync($"/api/tasks/{id}{action}", new { });
+            SetStatus($"{action}: {id[..8]}");
+            await LoadTasksAsync();
+        }
+        catch (Exception ex) { SetStatus(ex.Message); }
+    }
+
+    // ---------------- memory ----------------
+
+    private async Task LoadMemoryAsync()
+    {
+        if (_api == null) return;
+        var arr = await _api.GetAsync("/api/memory");
+        _memories.Clear();
+        MemoryList.Items.Clear();
+        if (arr.ValueKind != JsonValueKind.Array) return;
+        foreach (var m in arr.EnumerateArray())
+        {
+            _memories.Add(m.Clone());
+            MemoryList.Items.Add(new ListBoxItem
+            {
+                Tag = S(m, "id"),
+                Content = new StackPanel
+                {
+                    Spacing = 3,
+                    Children =
+                    {
+                        new TextBlock { Text = $"[{S(m, "kind")} · {S(m, "trust")}] {S(m, "text")}", FontSize = 12, TextWrapping = TextWrapping.Wrap },
+                        new TextBlock { Text = "source: " + S(m, "source") + " · " + S(m, "updated_at"), FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
+                    }
+                }
+            });
+        }
+    }
+
+    private async void OnMemoryRefreshClick(object? sender, RoutedEventArgs e) { try { await LoadMemoryAsync(); } catch (Exception ex) { SetStatus(ex.Message); } }
+    private async void OnMemorySearchClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null) return;
+        try
+        {
+            var arr = await _api.PostAsync("/api/memory/search", new { query = MemorySearchBox.Text ?? "", limit = 20 });
+            MemoryList.Items.Clear();
+            _memories.Clear();
+            foreach (var m in arr.EnumerateArray())
+            {
+                _memories.Add(m.Clone());
+                MemoryList.Items.Add(new ListBoxItem { Tag = S(m, "id"), Content = $"[{S(m, "score")}] {S(m, "text")}" });
+            }
+        }
+        catch (Exception ex) { SetStatus(ex.Message); }
+    }
+
+    private async void OnMemoryAddClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null || string.IsNullOrWhiteSpace(MemoryTextBox.Text)) return;
+        try
+        {
+            var kind = (MemoryKindBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "fact";
+            await _api.PostAsync("/api/memory", new { kind, text = MemoryTextBox.Text, source = "gui" });
+            MemoryTextBox.Text = "";
+            await LoadMemoryAsync();
+        }
+        catch (Exception ex) { SetStatus("Память: " + ex.Message); }
+    }
+
+    private async void OnMemoryDeleteClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null || MemoryList.SelectedItem is not ListBoxItem item || item.Tag is not string id) return;
+        try { await _api.DeleteAsync($"/api/memory/{id}"); await LoadMemoryAsync(); }
+        catch (Exception ex) { SetStatus(ex.Message); }
+    }
+
+    private async void OnMemoryTrustClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null || MemoryList.SelectedItem is not ListBoxItem item || item.Tag is not string id) return;
+        try { await _api.PostAsync($"/api/memory/{id}/trust", new { trust = "trusted" }); await LoadMemoryAsync(); }
+        catch (Exception ex) { SetStatus(ex.Message); }
+    }
+
+    private async void OnMemoryMergeClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null) return;
+        try { var r = await _api.PostAsync("/api/memory/merge", new { }); SetStatus("Удалено дубликатов: " + S(r, "removed")); await LoadMemoryAsync(); }
+        catch (Exception ex) { SetStatus(ex.Message); }
+    }
+
+    // ---------------- MCP ----------------
+
+    private async Task LoadMcpAsync()
+    {
+        if (_api == null) return;
+        var root = await _api.GetAsync("/api/mcp");
+        _mcpServers.Clear();
+        McpList.Items.Clear();
+        McpToolsList.Items.Clear();
+        if (root.TryGetProperty("servers", out var servers) && servers.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var s in servers.EnumerateArray())
+            {
+                _mcpServers.Add(s.Clone());
+                McpList.Items.Add(new ListBoxItem
+                {
+                    Tag = S(s, "id"),
+                    Content = new StackPanel
+                    {
+                        Spacing = 2,
+                        Children =
+                        {
+                            new TextBlock { Text = S(s, "name") + "  ·  " + S(s, "transport"), FontSize = 12, FontWeight = FontWeight.SemiBold },
+                            new TextBlock { Text = S(s, "command", S(s, "url")), FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
+                        }
+                    }
+                });
+            }
+        }
+        if (root.TryGetProperty("tools", out var tools) && tools.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var t in tools.EnumerateArray())
+            {
+                var title = S(t, "exposed_name", S(t, "name"));
+                var desc = S(t, "description");
+                McpToolsList.Items.Add(new ListBoxItem { Content = new StackPanel { Spacing = 2, Children = { new TextBlock { Text = title, FontSize = 11, FontWeight = FontWeight.SemiBold }, new TextBlock { Text = desc, FontSize = 10, Foreground = Brush.Parse("#8D97AA"), TextWrapping = TextWrapping.Wrap } } } });
+            }
+        }
+        McpHint.Text = $"серверов: {_mcpServers.Count}";
+    }
+
+    private async void OnMcpAddClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null) return;
+        var name = McpNameBox.Text?.Trim();
+        if (string.IsNullOrEmpty(name)) { SetStatus("Укажите id MCP-сервера."); return; }
+        var transport = (McpTransportCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "stdio";
+        var commandLine = McpCommandBox.Text?.Trim() ?? "";
+        var parts = commandLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        try
+        {
+            await _api.PostAsync("/api/mcp", new
+            {
+                id = name, name, transport,
+                command = parts.Length > 0 ? parts[0] : null,
+                args = parts.Length > 1 ? parts.Skip(1).ToArray() : Array.Empty<string>(),
+                url = string.IsNullOrWhiteSpace(McpUrlBox.Text) ? null : McpUrlBox.Text,
+                headers = new Dictionary<string, string>()
+            });
+            await LoadMcpAsync();
+            SetStatus("MCP-сервер добавлен.");
+        }
+        catch (Exception ex) { SetStatus("MCP: " + ex.Message); }
+    }
+
+    private string? SelectedMcpId() => (McpList.SelectedItem as ListBoxItem)?.Tag as string;
+
+    private async void OnMcpConnectClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null || SelectedMcpId() is not string id) return;
+        try { await _api.PostAsync($"/api/mcp/{id}/connect", new { }); await LoadMcpAsync(); }
+        catch (Exception ex) { SetStatus("MCP connect: " + ex.Message); }
+    }
+
+    private async void OnMcpRestartClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null || SelectedMcpId() is not string id) return;
+        try { await _api.PostAsync($"/api/mcp/{id}/restart", new { }); await LoadMcpAsync(); }
+        catch (Exception ex) { SetStatus("MCP restart: " + ex.Message); }
+    }
+
+    private async void OnMcpDisconnectClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null || SelectedMcpId() is not string id) return;
+        try { await _api.PostAsync($"/api/mcp/{id}/disconnect", new { }); await LoadMcpAsync(); }
+        catch (Exception ex) { SetStatus(ex.Message); }
+    }
+
+    private async void OnMcpDeleteClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null || SelectedMcpId() is not string id) return;
+        try { await _api.DeleteAsync($"/api/mcp/{id}"); await LoadMcpAsync(); }
+        catch (Exception ex) { SetStatus(ex.Message); }
+    }
+
+    // ---------------- tools, agents ----------------
+
+    private async Task LoadToolsAsync()
+    {
+        if (_api == null) return;
+        var arr = await _api.GetAsync("/api/tools");
+        ToolList.Items.Clear();
+        if (arr.ValueKind != JsonValueKind.Array) return;
+        foreach (var t in arr.EnumerateArray())
+        {
+            ToolList.Items.Add(new ListBoxItem
+            {
+                Content = new StackPanel
+                {
+                    Spacing = 3,
+                    Children =
+                    {
+                        new TextBlock { Text = S(t, "name") + "   [" + S(t, "permission") + "]", FontSize = 12, FontWeight = FontWeight.SemiBold },
+                        new TextBlock { Text = S(t, "description"), FontSize = 10, Foreground = Brush.Parse("#8D97AA"), TextWrapping = TextWrapping.Wrap }
+                    }
+                }
+            });
+        }
+    }
+
+    private async Task LoadAgentsAsync()
+    {
+        if (_api == null) return;
+        var arr = await _api.GetAsync("/api/agents");
+        AgentList.Items.Clear();
+        AgentCombo.Items.Clear();
+        if (arr.ValueKind != JsonValueKind.Array) return;
+        foreach (var a in arr.EnumerateArray())
+        {
+            var id = S(a, "id");
+            AgentList.Items.Add(new ListBoxItem
+            {
+                Content = new StackPanel
+                {
+                    Spacing = 3,
+                    Children =
+                    {
+                        new TextBlock { Text = $"{S(a, "name")}  ({S(a, "role")})", FontSize = 12, FontWeight = FontWeight.SemiBold },
+                        new TextBlock { Text = $"model: {S(a, "model")}  ·  provider: {S(a, "provider_id")}  ·  активных: {S(a, "active_tasks")}", FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
+                    }
+                }
+            });
+            AgentCombo.Items.Add(new ComboBoxItem { Content = S(a, "name"), Tag = id });
+        }
+        SelectComboByTag(AgentCombo, "orchestrator");
+        UpdateModelBadge();
+    }
+
+    private void OnAgentSelected(object? sender, SelectionChangedEventArgs e) => UpdateModelBadge();
+
+    private void UpdateModelBadge()
+    {
+        if (AgentCombo.SelectedItem is ComboBoxItem c && c.Tag is string id)
+        {
+            var agent = _api == null ? null : (object?)null;
+            ModelBadge.Text = id;
+        }
+    }
+
+    // ---------------- providers ----------------
+
+    private async Task LoadProvidersAsync()
+    {
+        if (_api == null) return;
+        var arr = await _api.GetAsync("/api/providers");
+        _providers.Clear();
+        ProviderList.Items.Clear();
+        foreach (var p in arr.EnumerateArray())
+        {
+            _providers.Add(p.Clone());
+            ProviderList.Items.Add(new ListBoxItem
+            {
+                Tag = S(p, "id"),
+                Content = new StackPanel
+                {
+                    Spacing = 2,
+                    Children =
+                    {
+                        new TextBlock { Text = S(p, "name") + "  ·  " + S(p, "kind"), FontSize = 12, FontWeight = FontWeight.SemiBold },
+                        new TextBlock { Text = S(p, "model") + "  ·  " + S(p, "base_url"), FontSize = 10, Foreground = Brush.Parse("#8D97AA"), TextWrapping = TextWrapping.Wrap }
+                    }
+                }
+            });
+        }
+        if (ProviderList.Items.Count > 0) ProviderList.SelectedIndex = 0;
+    }
+
+    private void OnProviderSelected(object? sender, SelectionChangedEventArgs e)
+    {
+        if (ProviderList.SelectedItem is not ListBoxItem item || item.Tag is not string id) return;
+        var p = _providers.FirstOrDefault(x => S(x, "id") == id);
+        if (p.ValueKind != JsonValueKind.Object) return;
+        ProviderBaseUrlBox.Text = S(p, "base_url");
+        ProviderModelBox.Text = S(p, "model");
+        ProviderContextBox.Text = S(p, "context_window");
+        ProviderKeyBox.Text = "";
+    }
+
+    private async void OnProviderSaveClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null || ProviderList.SelectedItem is not ListBoxItem item || item.Tag is not string id) return;
+        var p = _providers.FirstOrDefault(x => S(x, "id") == id);
+        if (p.ValueKind != JsonValueKind.Object) return;
+        try
+        {
+            var node = JsonNode.Parse(p.GetRawText())!.AsObject();
+            node["base_url"] = ProviderBaseUrlBox.Text ?? "";
+            node["model"] = ProviderModelBox.Text ?? "";
+            if (int.TryParse(ProviderContextBox.Text, out var cw)) node["context_window"] = cw;
+            await _api.PutAsync($"/api/providers/{id}", node);
+            if (!string.IsNullOrWhiteSpace(ProviderKeyBox.Text))
+                await _api.PostAsync($"/api/providers/{id}/secret", new { value = ProviderKeyBox.Text });
+            ProviderHint.Text = "Сохранено. Провайдер перезагружен.";
+            await LoadProvidersAsync();
+        }
+        catch (Exception ex) { ProviderHint.Text = ex.Message; }
+    }
+
+    private async void OnProviderTestClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null || ProviderList.SelectedItem is not ListBoxItem item || item.Tag is not string id) return;
+        try
+        {
+            var r = await _api.PostAsync($"/api/providers/{id}/test", new { });
+            var models = r.TryGetProperty("models", out var m) && m.ValueKind == JsonValueKind.Array ? m.GetArrayLength() : 0;
+            ProviderHint.Text = $"Соединение OK. Моделей: {models}.";
+        }
+        catch (Exception ex) { ProviderHint.Text = "Ошибка: " + ex.Message; }
+    }
+
+    // ---------------- voice ----------------
+
+    private async Task LoadVoiceStatusAsync()
+    {
+        if (_api == null) return;
+        var s = await _api.GetAsync("/api/voice/status");
+        var recording = s.TryGetProperty("recording", out var r) && r.ValueKind == JsonValueKind.True;
+        VoiceStatusText.Text = recording ? "● Идёт запись…" : "Запись не запущена";
+        VoiceStatusText.Foreground = recording ? Brush.Parse("#F87171") : Brush.Parse("#8D97AA");
+        if (s.TryGetProperty("config", out var cfg))
+        {
+            if (string.IsNullOrEmpty(WhisperUrlBox.Text)) WhisperUrlBox.Text = S(cfg, "whisper_server_url");
+        }
+    }
+
+    private async void OnVoiceStartClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null) return;
+        try { await _api.PostAsync("/api/voice/start", new { }); VoiceStatusText.Text = "● Идёт запись…"; VoiceStatusText.Foreground = Brush.Parse("#F87171"); }
+        catch (Exception ex) { VoiceStatusText.Text = ex.Message; }
+    }
+
+    private async void OnVoiceStopClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null) return;
+        try
+        {
+            VoiceStatusText.Text = "Распознавание…";
+            var r = await _api.PostAsync("/api/voice/stop", new { });
+            var text = S(r, "text");
+            VoiceTranscript.Text = text;
+            VoiceStatusText.Text = "Готово";
+            if (!string.IsNullOrWhiteSpace(text)) { InputBox.Text = text; ShowChat(); }
+        }
+        catch (Exception ex) { VoiceStatusText.Text = "Ошибка: " + ex.Message; }
+    }
+
+    private async void OnVoiceSpeakClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null) return;
+        try { await _api.PostAsync("/api/voice/speak", new { text = string.IsNullOrWhiteSpace(VoiceTranscript.Text) ? "Голосовой движок готов" : VoiceTranscript.Text }); }
+        catch (Exception ex) { VoiceStatusText.Text = ex.Message; }
+    }
+
+    private async void OnVoiceSaveClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null) return;
+        try
+        {
+            await _api.PutAsync("/api/config/voice", new
+            {
+                whisper_server_url = WhisperUrlBox.Text,
+                language = (VoiceLangCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "auto"
+            });
+            VoiceStatusText.Text = "Настройки голоса сохранены.";
+        }
+        catch (Exception ex) { VoiceStatusText.Text = ex.Message; }
+    }
+
+    // ---------------- monitor, log, settings ----------------
+
+    private async Task RefreshStateAsync()
+    {
+        if (_api == null) return;
+        var state = await _api.GetAsync("/api/state");
+        var system = await _api.GetAsync("/api/system");
+        MonitorText.Text = "STATE\n" + JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true }) +
+                           "\n\nSYSTEM\n" + JsonSerializer.Serialize(system, new JsonSerializerOptions { WriteIndented = true });
+        MonitorUpdated.Text = "обновлено " + DateTime.Now.ToString("HH:mm:ss");
+        if (state.TryGetProperty("counts", out var counts))
+        {
+            if (counts.TryGetProperty("active_tasks", out var at)) TopTaskText.Text = "активных задач: " + at.GetInt64();
+        }
+        if (state.TryGetProperty("gpu", out var gpu) && gpu.TryGetProperty("gpus", out var gpus) && gpus.ValueKind == JsonValueKind.Array)
+        {
+            var list = gpus.EnumerateArray().Select(g => $"{S(g, "name")} {S(g, "memory_used_mb")}/{S(g, "memory_total_mb")} MB").ToList();
+            SidebarStatus.Text = "runtime: online\n" + string.Join("\n", list);
+        }
+    }
+
+    private async void OnMonitorRefreshClick(object? sender, RoutedEventArgs e) { try { await RefreshStateAsync(); } catch (Exception ex) { MonitorText.Text = ex.Message; } }
+
+    private void AddLogLine(string line)
+    {
+        LogList.Items.Insert(0, line);
+        while (LogList.Items.Count > 400) LogList.Items.RemoveAt(LogList.Items.Count - 1);
+    }
+
+    private async Task LoadLogAsync()
+    {
+        if (_api == null) return;
+        var arr = await _api.GetAsync("/api/audit");
+        LogList.Items.Clear();
+        if (arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var a in arr.EnumerateArray())
+                LogList.Items.Add($"{S(a, "at")}  {S(a, "actor")}  {S(a, "action")}  {S(a, "outcome")}");
+        }
+        LogHint.Text = DateTime.Now.ToString("HH:mm:ss");
+    }
+
+    private void OnLogRefreshClick(object? sender, RoutedEventArgs e) => _ = LoadLogAsync();
+    private void OnLogClearClick(object? sender, RoutedEventArgs e) => LogList.Items.Clear();
+
+    private async Task LoadConfigAsync()
+    {
+        if (_api == null) return;
+        var cfg = await _api.GetAsync("/api/config");
+        SettingsWorkspaceBox.Text = S(cfg, "workspace_root");
+        SettingsApiText.Text = $"API: {_backend.BaseUrl} (loopback)";
+        SettingsConfigText.Text = $"Конфигурация: {_backend.ConfigPath}";
+    }
+
+    private async void OnSettingsSaveClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null) return;
+        try
+        {
+            await _api.PutAsync("/api/config/general", new
+            {
+                workspace_root = SettingsWorkspaceBox.Text,
+                language = (SettingsLanguageCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "ru"
+            });
+            SetStatus("Настройки сохранены. Workspace применяется к новым задачам.");
+        }
+        catch (Exception ex) { SetStatus(ex.Message); }
+    }
+
+    private void OnOpenDataClick(object? sender, RoutedEventArgs e)
+    {
+        try { Process.Start(new ProcessStartInfo("explorer.exe", Path.GetDirectoryName(_backend.ConfigPath)!) { UseShellExecute = true }); }
+        catch (Exception ex) { SetStatus(ex.Message); }
+    }
+
+    private void OnApprovalClick(object? sender, RoutedEventArgs e) { }
+    private async void OnApproveClick(object? sender, RoutedEventArgs e) => await ResolveApprovalAsync(true);
+    private async void OnDenyClick(object? sender, RoutedEventArgs e) => await ResolveApprovalAsync(false);
+
+    private async Task ResolveApprovalAsync(bool approved)
+    {
+        if (_api == null || _approvalId == null) return;
+        try
+        {
+            await _api.PostAsync($"/api/approvals/{_approvalId}", new { approved, remember = false });
+            ApprovalPanel.IsVisible = false;
+            _approvalId = null;
+            SetStatus(approved ? "Действие разрешено." : "Действие отклонено.");
+        }
+        catch (Exception ex) { SetStatus(ex.Message); }
+    }
+
+    // ---------------- helpers ----------------
+
+    private void OnRefreshClick(object? sender, RoutedEventArgs e) => _ = RefreshAllAsync();
+    private async Task RefreshAllAsync()
+    {
+        try
+        {
+            await LoadSessionsAsync();
+            await LoadTasksAsync();
+            await RefreshStateAsync();
+            await LoadLogAsync();
+            SetStatus("Обновлено.");
+        }
+        catch (Exception ex) { SetStatus(ex.Message); }
+    }
+
+    private void OnLanguageClick(object? sender, RoutedEventArgs e)
+    {
+        _language = _language == "ru" ? "en" : "ru";
+        ApplyLanguage();
+    }
+
+    private void ApplyLanguage()
+    {
+        var en = _language == "en";
+        LangButton.Content = en ? "RU" : "EN";
+        NavChat.Content = en ? "◈  Chat" : "◈  Чат";
+        NavTasks.Content = en ? "▤  Tasks" : "▤  Задачи";
+        NavMemory.Content = en ? "◉  Memory" : "◉  Память";
+        NavMcp.Content = en ? "⬡  MCP servers" : "⬡  MCP-серверы";
+        NavTools.Content = en ? "⌘  Tools" : "⌘  Инструменты";
+        NavAgents.Content = en ? "◫  Agents" : "◫  Агенты";
+        NavProviders.Content = en ? "◎  LLM providers" : "◎  LLM-провайдеры";
+        NavVoice.Content = en ? "◍  Voice" : "◍  Голос";
+        NavMonitor.Content = en ? "▥  Monitor" : "▥  Мониторинг";
+        NavLog.Content = en ? "≣  Log" : "≣  Журнал";
+        NavSettings.Content = en ? "⚙  Settings" : "⚙  Настройки";
+        NewChatTopButton.Content = en ? "+ New chat" : "+ Новый чат";
+        SendButton.Content = en ? "Send ↵" : "Отправить ↵";
+        StopButton.Content = en ? "■ Stop" : "■ Стоп";
+        if (ChatTitle.Text == "Новый диалог" || ChatTitle.Text == "New chat") ChatTitle.Text = en ? "New chat" : "Новый диалог";
+        ChatSubtitle.Text = en ? "Agent runtime · planning · tools · verification" : "Агентный runtime · планирование · инструменты · проверка";
+        SetStatus(en ? "Language switched. Runtime messages remain as configured." : "Язык переключён.");
+    }
+
+    private void SetStatus(string text) => StatusText.Text = text;
+    private void ScrollToEnd() => MessagesScroll.ScrollToEnd();
+    private void ScrollTaskPanel() { }
+
+    private static string S(JsonElement e, string prop, string fallback = "")
+    {
+        if (e.ValueKind == JsonValueKind.Object && e.TryGetProperty(prop, out var v))
+        {
+            return v.ValueKind switch
+            {
+                JsonValueKind.String => v.GetString() ?? fallback,
+                JsonValueKind.Number => v.ToString(),
+                JsonValueKind.True => "true",
+                JsonValueKind.False => "false",
+                _ => v.ToString()
+            };
+        }
+        return fallback;
+    }
+
+    private static string Shorten(string? s, int max)
+    {
+        if (string.IsNullOrEmpty(s)) return "";
+        return s.Length <= max ? s : s[..max] + "…";
+    }
+
+    private static void SelectComboByTag(ComboBox combo, string tag)
+    {
+        foreach (var item in combo.Items)
+        {
+            if (item is ComboBoxItem c && c.Tag is string t && t == tag)
+            {
+                combo.SelectedItem = c;
+                return;
+            }
+        }
+    }
+}

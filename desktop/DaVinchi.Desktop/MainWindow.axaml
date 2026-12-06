@@ -1,0 +1,399 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        mc:Ignorable="d" d:DesignWidth="1500" d:DesignHeight="950"
+        x:Class="DaVinchi.Desktop.MainWindow"
+        Title="DaVinchi Dictator — Native Windows AI Harness"
+        Width="1560" Height="980" MinWidth="1180" MinHeight="760"
+        WindowStartupLocation="CenterScreen">
+  <Window.Styles>
+    <Style Selector="Border.message">
+      <Setter Property="Background" Value="{DynamicResource Panel}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Line}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="10" />
+      <Setter Property="Padding" Value="14,10" />
+      <Setter Property="Margin" Value="0,0,0,10" />
+    </Style>
+    <Style Selector="Border.message.user">
+      <Setter Property="Background" Value="#151B24" />
+      <Setter Property="BorderBrush" Value="#2B3547" />
+    </Style>
+    <Style Selector="Border.toolcard">
+      <Setter Property="Background" Value="#0F141B" />
+      <Setter Property="BorderBrush" Value="#223044" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Padding" Value="10,8" />
+      <Setter Property="Margin" Value="0,0,0,8" />
+    </Style>
+    <Style Selector="Border.badge">
+      <Setter Property="CornerRadius" Value="20" />
+      <Setter Property="Padding" Value="9,3" />
+      <Setter Property="Background" Value="#1A2130" />
+    </Style>
+  </Window.Styles>
+
+  <Grid RowDefinitions="58,*,30">
+    <!-- top bar -->
+    <Border Grid.Row="0" Background="#0E1116" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1">
+      <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto" Margin="18,0">
+        <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+          <Border Width="28" Height="28" CornerRadius="7" Background="{DynamicResource Accent}">
+            <TextBlock Text="D" FontWeight="Bold" FontSize="16" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+          </Border>
+          <StackPanel Spacing="-2">
+            <TextBlock Text="DAVINCHI DICTATOR" FontWeight="Bold" FontSize="14" LetterSpacing="1.2" />
+            <TextBlock Text="Native Windows AI Harness" FontSize="10" Classes="muted" />
+          </StackPanel>
+        </StackPanel>
+        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" Margin="24,0,0,0">
+          <Border Classes="badge">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <Ellipse Width="7" Height="7" Fill="{DynamicResource Muted}" x:Name="HealthDot" VerticalAlignment="Center" />
+              <TextBlock x:Name="ConnectionText" Text="подключение…" FontSize="11" Classes="muted" />
+            </StackPanel>
+          </Border>
+          <TextBlock x:Name="TopTaskText" Text="" FontSize="11" Classes="muted" VerticalAlignment="Center" />
+        </StackPanel>
+        <Button Grid.Column="2" x:Name="LangButton" Content="EN" Classes="ghost" Click="OnLanguageClick" ToolTip.Tip="Переключить язык интерфейса" />
+        <Button Grid.Column="3" x:Name="RefreshButton" Content="Обновить" Classes="ghost" Click="OnRefreshClick" />
+        <Button Grid.Column="4" x:Name="NewChatTopButton" Content="+ Новый чат" Classes="accent" Click="OnNewChatClick" />
+      </Grid>
+    </Border>
+
+    <!-- body -->
+    <Grid Grid.Row="1" ColumnDefinitions="252,*,400">
+      <!-- left -->
+      <Border Grid.Column="0" Background="#0D1015" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,1,0">
+        <Grid RowDefinitions="Auto,*,Auto" Margin="12,14">
+          <StackPanel Grid.Row="0" Spacing="6">
+            <TextBlock Text="СЕССИИ" Classes="label" Margin="4,0,0,2" />
+            <Button Content="+ Новая сессия" Classes="accent" HorizontalAlignment="Stretch" Click="OnNewChatClick" />
+          </StackPanel>
+          <ListBox Grid.Row="1" x:Name="SessionsList" Margin="0,10" SelectionChanged="OnSessionSelected" />
+          <StackPanel Grid.Row="2" Spacing="2">
+            <Border Height="1" Background="{DynamicResource Line}" Margin="0,6,0,8" />
+            <Button x:Name="NavChat" Content="◈  Чат" Classes="nav active" Tag="chat" Click="OnNavClick" />
+            <Button x:Name="NavTasks" Content="▤  Задачи" Classes="nav" Tag="tasks" Click="OnNavClick" />
+            <Button x:Name="NavMemory" Content="◉  Память" Classes="nav" Tag="memory" Click="OnNavClick" />
+            <Button x:Name="NavMcp" Content="⬡  MCP-серверы" Classes="nav" Tag="mcp" Click="OnNavClick" />
+            <Button x:Name="NavTools" Content="⌘  Инструменты" Classes="nav" Tag="tools" Click="OnNavClick" />
+            <Button x:Name="NavAgents" Content="◫  Агенты" Classes="nav" Tag="agents" Click="OnNavClick" />
+            <Button x:Name="NavProviders" Content="◎  LLM-провайдеры" Classes="nav" Tag="providers" Click="OnNavClick" />
+            <Button x:Name="NavVoice" Content="◍  Голос" Classes="nav" Tag="voice" Click="OnNavClick" />
+            <Button x:Name="NavMonitor" Content="▥  Мониторинг" Classes="nav" Tag="monitor" Click="OnNavClick" />
+            <Button x:Name="NavLog" Content="≣  Журнал" Classes="nav" Tag="log" Click="OnNavClick" />
+            <Button x:Name="NavSettings" Content="⚙  Настройки" Classes="nav" Tag="settings" Click="OnNavClick" />
+            <TextBlock x:Name="SidebarStatus" Text="runtime: —" FontSize="10" Classes="muted" Margin="6,8,0,0" />
+          </StackPanel>
+        </Grid>
+      </Border>
+
+      <!-- center -->
+      <Grid Grid.Column="1">
+        <Grid x:Name="ChatPanel" RowDefinitions="Auto,*,Auto" Margin="18,14,18,14">
+          <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" Margin="0,0,0,10">
+            <StackPanel Spacing="2">
+              <TextBlock x:Name="ChatTitle" Text="Новый диалог" Classes="h1" />
+              <TextBlock x:Name="ChatSubtitle" Text="Агентный runtime · планирование · инструменты · проверка" Classes="muted" FontSize="11" />
+            </StackPanel>
+            <ComboBox Grid.Column="1" x:Name="AgentCombo" Width="190" Margin="10,0" VerticalAlignment="Center" />
+            <Border Grid.Column="2" Classes="badge" VerticalAlignment="Center">
+              <TextBlock x:Name="ModelBadge" Text="model" FontSize="11" Classes="muted" />
+            </Border>
+          </Grid>
+          <Border Grid.Row="1" Classes="card" Padding="12">
+            <ScrollViewer x:Name="MessagesScroll" VerticalScrollBarVisibility="Auto">
+              <StackPanel x:Name="MessagesPanel" Spacing="0" />
+            </ScrollViewer>
+          </Border>
+          <Border Grid.Row="2" Classes="card" Margin="0,10,0,0" Padding="10">
+            <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto">
+              <TextBox Grid.Row="0" Grid.ColumnSpan="2" x:Name="InputBox" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="58" MaxHeight="150" Watermark="Опишите задачу. Ctrl+Enter — отправить, Enter — перенос строки." KeyDown="OnInputKeyDown" />
+              <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
+                <Button x:Name="StopButton" Content="■ Стоп" Classes="ghost" IsEnabled="False" Click="OnStopClick" />
+                <Button x:Name="SendButton" Content="Отправить ↵" Classes="accent" Click="OnSendClick" />
+              </StackPanel>
+              <TextBlock Grid.Row="1" Grid.Column="0" x:Name="ComposerHint" Text="Разрешённый workspace; действия вне него требуют подтверждения." FontSize="10" Classes="muted" VerticalAlignment="Center" Margin="2,8,0,0" />
+            </Grid>
+          </Border>
+        </Grid>
+
+        <Grid x:Name="SectionPanel" IsVisible="False" RowDefinitions="Auto,*" Margin="18,14,18,14">
+          <StackPanel Grid.Row="0" Spacing="2" Margin="0,0,0,8">
+            <TextBlock x:Name="SectionTitle" Text="Раздел" Classes="h1" />
+            <TextBlock x:Name="SectionSubtitle" Text="" Classes="muted" FontSize="11" />
+          </StackPanel>
+          <TabControl Grid.Row="1" x:Name="SectionTabs" SelectionChanged="OnSectionTabChanged">
+            <TabItem Header="Задачи">
+              <Grid ColumnDefinitions="300,*" Margin="0,8,0,0">
+                <ListBox x:Name="TaskList" SelectionChanged="OnTaskSelected" />
+                <Border Grid.Column="1" Classes="card" Margin="10,0,0,0" Padding="12">
+                  <Grid RowDefinitions="Auto,*,Auto">
+                    <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="8">
+                      <Button Content="Открыть" Click="OnOpenTaskClick" />
+                      <Button Content="Пауза" Click="OnPauseTaskClick" />
+                      <Button Content="Продолжить" Click="OnResumeTaskClick" />
+                      <Button Content="Остановить" Classes="accent" Click="OnCancelTaskClick" />
+                    </StackPanel>
+                    <ScrollViewer Grid.Row="1" Margin="0,10,0,0">
+                      <SelectableTextBlock x:Name="TaskDetailText" TextWrapping="Wrap" FontSize="12" />
+                    </ScrollViewer>
+                    <TextBlock Grid.Row="2" x:Name="TaskListHint" Text="" Classes="muted" FontSize="10" />
+                  </Grid>
+                </Border>
+              </Grid>
+            </TabItem>
+
+            <TabItem Header="Память">
+              <Grid RowDefinitions="Auto,Auto,*" Margin="0,8,0,0">
+                <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="8">
+                  <TextBox x:Name="MemorySearchBox" Width="260" Watermark="Поиск по памяти…" />
+                  <Button Content="Найти" Click="OnMemorySearchClick" />
+                  <Button Content="Вся память" Click="OnMemoryRefreshClick" />
+                  <Button Content="Объединить дубли" Click="OnMemoryMergeClick" />
+                </StackPanel>
+                <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
+                  <ComboBox x:Name="MemoryKindBox" Width="140" SelectedIndex="0">
+                    <ComboBoxItem Content="project" />
+                    <ComboBoxItem Content="preference" />
+                    <ComboBoxItem Content="fact" />
+                    <ComboBoxItem Content="person" />
+                    <ComboBoxItem Content="routine" />
+                  </ComboBox>
+                  <TextBox x:Name="MemoryTextBox" Width="420" Watermark="Новый факт (секреты запрещены)" />
+                  <Button Content="Добавить" Classes="accent" Click="OnMemoryAddClick" />
+                  <Button Content="Удалить" Click="OnMemoryDeleteClick" />
+                  <Button Content="Доверять" Click="OnMemoryTrustClick" />
+                </StackPanel>
+                <ListBox Grid.Row="2" x:Name="MemoryList" Margin="0,10,0,0" />
+              </Grid>
+            </TabItem>
+
+            <TabItem Header="MCP">
+              <Grid RowDefinitions="Auto,Auto,*" Margin="0,8,0,0">
+                <StackPanel Grid.Row="0" Spacing="8">
+                  <TextBlock Text="Подключение MCP-серверов (STDIO / Streamable HTTP / SSE)" Classes="h2" />
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <TextBox x:Name="McpNameBox" Width="150" Watermark="id / имя" />
+                    <ComboBox x:Name="McpTransportCombo" Width="150" SelectedIndex="0">
+                      <ComboBoxItem Content="stdio" />
+                      <ComboBoxItem Content="http" />
+                      <ComboBoxItem Content="sse" />
+                    </ComboBox>
+                    <TextBox x:Name="McpCommandBox" Width="260" Watermark="команда (stdio), напр. npx" />
+                    <TextBox x:Name="McpUrlBox" Width="260" Watermark="URL (http/sse)" />
+                    <Button Content="Добавить" Classes="accent" Click="OnMcpAddClick" />
+                  </StackPanel>
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button Content="Подключить" Click="OnMcpConnectClick" />
+                    <Button Content="Перезапустить" Click="OnMcpRestartClick" />
+                    <Button Content="Отключить" Click="OnMcpDisconnectClick" />
+                    <Button Content="Удалить" Click="OnMcpDeleteClick" />
+                    <TextBlock x:Name="McpHint" Text="" Classes="muted" FontSize="11" VerticalAlignment="Center" />
+                  </StackPanel>
+                </StackPanel>
+                <Grid Grid.Row="2" ColumnDefinitions="*,*" Margin="0,10,0,0">
+                  <ListBox x:Name="McpList" />
+                  <ListBox Grid.Column="1" x:Name="McpToolsList" Margin="8,0,0,0" />
+                </Grid>
+              </Grid>
+            </TabItem>
+
+            <TabItem Header="Инструменты">
+              <Grid RowDefinitions="Auto,*" Margin="0,8,0,0">
+                <TextBlock Grid.Row="0" Text="Встроенные и MCP-инструменты, доступные агенту. Политика разрешений указана для каждого." Classes="muted" Margin="0,0,0,8" />
+                <ListBox Grid.Row="1" x:Name="ToolList" />
+              </Grid>
+            </TabItem>
+
+            <TabItem Header="Агенты">
+              <Grid RowDefinitions="Auto,*" Margin="0,8,0,0">
+                <TextBlock Grid.Row="0" Text="Профили агентов: роль, модель, лимиты и право делегирования." Classes="muted" Margin="0,0,0,8" />
+                <ListBox Grid.Row="1" x:Name="AgentList" />
+              </Grid>
+            </TabItem>
+
+            <TabItem Header="Провайдеры">
+              <Grid ColumnDefinitions="340,*" Margin="0,8,0,0">
+                <ListBox x:Name="ProviderList" SelectionChanged="OnProviderSelected" />
+                <Border Grid.Column="1" Classes="card" Margin="10,0,0,0" Padding="14">
+                  <StackPanel Spacing="8">
+                    <TextBlock Text="Настройки провайдера" Classes="h2" />
+                    <TextBlock Text="Base URL" Classes="label" />
+                    <TextBox x:Name="ProviderBaseUrlBox" />
+                    <TextBlock Text="Model ID" Classes="label" />
+                    <TextBox x:Name="ProviderModelBox" />
+                    <TextBlock Text="Context window" Classes="label" />
+                    <TextBox x:Name="ProviderContextBox" />
+                    <TextBlock Text="API key (DPAPI, не хранится в открытом виде)" Classes="label" />
+                    <TextBox x:Name="ProviderKeyBox" PasswordChar="•" Watermark="оставьте пустым, чтобы не менять" />
+                    <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,6,0,0">
+                      <Button Content="Сохранить" Classes="accent" Click="OnProviderSaveClick" />
+                      <Button Content="Проверить / модели" Click="OnProviderTestClick" />
+                    </StackPanel>
+                    <TextBlock x:Name="ProviderHint" Text="" Classes="muted" FontSize="11" TextWrapping="Wrap" />
+                  </StackPanel>
+                </Border>
+              </Grid>
+            </TabItem>
+
+            <TabItem Header="Голос">
+              <Grid RowDefinitions="Auto,Auto,*" Margin="0,8,0,0">
+                <StackPanel Grid.Row="0" Spacing="8">
+                  <TextBlock Text="Push-to-Talk · Whisper.cpp · VAD · RU/EN" Classes="h2" />
+                  <TextBlock x:Name="VoiceStatusText" Text="Запись не запущена" Classes="muted" />
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button Content="● Начать запись" Classes="accent" Click="OnVoiceStartClick" />
+                    <Button Content="■ Остановить и распознать" Click="OnVoiceStopClick" />
+                    <Button Content="Озвучить ответ" Click="OnVoiceSpeakClick" />
+                  </StackPanel>
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <TextBox x:Name="WhisperUrlBox" Width="360" Watermark="http://127.0.0.1:8084/inference" />
+                    <ComboBox x:Name="VoiceLangCombo" Width="120" SelectedIndex="0">
+                      <ComboBoxItem Content="auto" />
+                      <ComboBoxItem Content="ru" />
+                      <ComboBoxItem Content="en" />
+                    </ComboBox>
+                    <Button Content="Сохранить" Click="OnVoiceSaveClick" />
+                  </StackPanel>
+                </StackPanel>
+                <Border Grid.Row="1" Classes="card" Margin="0,10,0,0" Padding="12">
+                  <SelectableTextBlock x:Name="VoiceTranscript" Text="Распознанный текст появится здесь." TextWrapping="Wrap" />
+                </Border>
+                <TextBlock Grid.Row="2" Text="Запись microphone сопровождается индикатором в трее и статусом. Голосовой ввод передаёт текст агенту." Classes="muted" Margin="0,8,0,0" />
+              </Grid>
+            </TabItem>
+
+            <TabItem Header="Мониторинг">
+              <Grid RowDefinitions="Auto,*" Margin="0,8,0,0">
+                <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="8">
+                  <Button Content="Обновить метрики" Classes="accent" Click="OnMonitorRefreshClick" />
+                  <TextBlock x:Name="MonitorUpdated" Text="" Classes="muted" VerticalAlignment="Center" />
+                </StackPanel>
+                <ScrollViewer Grid.Row="1" Margin="0,10,0,0">
+                  <SelectableTextBlock x:Name="MonitorText" TextWrapping="Wrap" FontFamily="Cascadia Mono, Consolas" FontSize="12" />
+                </ScrollViewer>
+              </Grid>
+            </TabItem>
+
+            <TabItem Header="Журнал">
+              <Grid RowDefinitions="Auto,*" Margin="0,8,0,0">
+                <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="8">
+                  <Button Content="Обновить аудит" Click="OnLogRefreshClick" />
+                  <Button Content="Очистить вид" Click="OnLogClearClick" />
+                  <TextBlock x:Name="LogHint" Text="" Classes="muted" VerticalAlignment="Center" />
+                </StackPanel>
+                <ListBox Grid.Row="1" x:Name="LogList" Margin="0,8,0,0" />
+              </Grid>
+            </TabItem>
+
+            <TabItem Header="Настройки">
+              <ScrollViewer Margin="0,8,0,0">
+                <StackPanel Spacing="10" MaxWidth="760" HorizontalAlignment="Left">
+                  <TextBlock Text="Общие настройки" Classes="h2" />
+                  <TextBlock Text="Workspace (разрешённый корень)" Classes="label" />
+                  <TextBox x:Name="SettingsWorkspaceBox" Width="620" />
+                  <TextBlock Text="Язык интерфейса" Classes="label" />
+                  <ComboBox x:Name="SettingsLanguageCombo" Width="220" SelectedIndex="0">
+                    <ComboBoxItem Content="Русский" Tag="ru" />
+                    <ComboBoxItem Content="English" Tag="en" />
+                  </ComboBox>
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button Content="Сохранить настройки" Classes="accent" Click="OnSettingsSaveClick" />
+                    <Button Content="Открыть каталог данных" Click="OnOpenDataClick" />
+                  </StackPanel>
+                  <Border Height="1" Background="{DynamicResource Line}" Margin="0,8" />
+                  <TextBlock Text="Подключение" Classes="h2" />
+                  <TextBlock x:Name="SettingsApiText" Text="" Classes="muted" TextWrapping="Wrap" />
+                  <TextBlock x:Name="SettingsConfigText" Text="" Classes="muted" TextWrapping="Wrap" />
+                  <TextBlock Text="Безопасность: локальный API слушает только loopback; секреты шифруются DPAPI. Агент не получает прав вне разрешённых каталогов." Classes="muted" TextWrapping="Wrap" />
+                </StackPanel>
+              </ScrollViewer>
+            </TabItem>
+          </TabControl>
+        </Grid>
+      </Grid>
+
+      <!-- right task panel -->
+      <Border Grid.Column="2" Background="#0D1015" BorderBrush="{DynamicResource Line}" BorderThickness="1,0,0,0">
+        <Grid RowDefinitions="Auto,Auto,*,Auto,Auto" Margin="14,14">
+          <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+            <StackPanel Spacing="2">
+              <TextBlock Text="ВЫПОЛНЕНИЕ ЗАДАЧИ" Classes="label" />
+              <TextBlock x:Name="TaskGoalText" Text="Нет активной задачи" Classes="h2" TextWrapping="Wrap" MaxHeight="70" TextTrimming="CharacterEllipsis" />
+            </StackPanel>
+            <Border Grid.Column="1" Classes="badge" VerticalAlignment="Top">
+              <TextBlock x:Name="TaskStatusText" Text="IDLE" FontSize="11" />
+            </Border>
+          </Grid>
+
+          <StackPanel Grid.Row="1" Spacing="7" Margin="0,12,0,0">
+            <Grid ColumnDefinitions="Auto,*,Auto">
+              <TextBlock Text="Контекст" Classes="label" />
+              <TextBlock Grid.Column="2" x:Name="ContextText" Text="—" Classes="muted" FontSize="10" />
+            </Grid>
+            <ProgressBar x:Name="ContextBar" Minimum="0" Maximum="100" Value="0" />
+            <Grid ColumnDefinitions="*,*,*" Margin="0,4,0,0">
+              <StackPanel>
+                <TextBlock Text="TTFT" Classes="label" />
+                <TextBlock x:Name="MetricTtft" Text="—" FontSize="12" />
+              </StackPanel>
+              <StackPanel Grid.Column="1">
+                <TextBlock Text="TOKENS/S" Classes="label" />
+                <TextBlock x:Name="MetricTps" Text="—" FontSize="12" />
+              </StackPanel>
+              <StackPanel Grid.Column="2">
+                <TextBlock Text="IN / OUT" Classes="label" />
+                <TextBlock x:Name="MetricTokens" Text="—" FontSize="12" />
+              </StackPanel>
+            </Grid>
+          </StackPanel>
+
+          <ScrollViewer Grid.Row="2" Margin="0,10,0,0">
+            <StackPanel Spacing="12">
+              <StackPanel Spacing="6">
+                <TextBlock Text="ПЛАН" Classes="label" />
+                <StackPanel x:Name="PlanList" Spacing="4" />
+              </StackPanel>
+              <StackPanel Spacing="6">
+                <TextBlock Text="ВЫЗОВЫ ИНСТРУМЕНТОВ" Classes="label" />
+                <StackPanel x:Name="ToolLog" Spacing="0" />
+              </StackPanel>
+            </StackPanel>
+          </ScrollViewer>
+
+          <Border Grid.Row="3" x:Name="ApprovalPanel" IsVisible="False" Classes="card" Background="#1D1416" BorderBrush="#5A2028" Padding="10" Margin="0,8,0,0">
+            <StackPanel Spacing="6">
+              <TextBlock Text="ТРЕБУЕТСЯ ПОДТВЕРЖДЕНИЕ" Classes="label" Foreground="{DynamicResource Amber}" />
+              <TextBlock x:Name="ApprovalText" Text="" TextWrapping="Wrap" FontSize="12" />
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button Content="Разрешить" Classes="accent" Click="OnApproveClick" />
+                <Button Content="Отклонить" Click="OnDenyClick" />
+              </StackPanel>
+            </StackPanel>
+          </Border>
+
+          <StackPanel Grid.Row="4" Spacing="6" Margin="0,10,0,0">
+            <Grid ColumnDefinitions="*,*,*" ColumnSpacing="6">
+              <Button Grid.Column="0" Content="Пауза" Click="OnPauseClick" />
+              <Button Grid.Column="1" x:Name="ResumeButton" Content="Продолжить" Click="OnResumeClick" />
+              <Button Grid.Column="2" Content="Стоп" Classes="accent" Click="OnStopClick" />
+            </Grid>
+            <TextBlock x:Name="AgentStateText" Text="Оркестратор: ожидание" FontSize="10" Classes="muted" />
+          </StackPanel>
+        </Grid>
+      </Border>
+    </Grid>
+
+    <Border Grid.Row="2" Background="#0E1116" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0">
+      <Grid ColumnDefinitions="*,Auto,Auto" Margin="14,0">
+        <TextBlock x:Name="StatusText" Text="Инициализация…" FontSize="10" Classes="muted" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+        <TextBlock Grid.Column="1" x:Name="TokenText" Text="" FontSize="10" Classes="muted" Margin="12,0" VerticalAlignment="Center" />
+        <TextBlock Grid.Column="2" Text="v0.1 · Rust core · Avalonia UI" FontSize="10" Classes="muted" VerticalAlignment="Center" />
+      </Grid>
+    </Border>
+  </Grid>
+</Window>
