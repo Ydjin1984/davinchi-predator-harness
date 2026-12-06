@@ -56,7 +56,7 @@ GUI сам поднимет runtime. Конфигурация: `%LOCALAPPDATA%\d
 cargo test -p davinci-core
 ```
 
-16 unit + 5 integration тестов. Реальный чат с Kibborg, русский Whisper и GUI проверены вручную. См. [docs/TEST_REPORT.md](docs/TEST_REPORT.md) и [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+16 unit + 7 integration тестов. Реальный чат с Kibborg, русский Whisper и GUI проверены вручную. См. [docs/TEST_REPORT.md](docs/TEST_REPORT.md) и [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Статус
 

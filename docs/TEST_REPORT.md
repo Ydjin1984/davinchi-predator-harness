@@ -6,7 +6,7 @@
 
 ```mermaid
 flowchart TD
-    U["Unit: 16<br/>context, memory, permissions, store, voice, DPAPI"] --> I["Integration: 5<br/>agent loop, approvals, cancel, MCP stdio/http"]
+    U["Unit: 16<br/>context, memory, permissions, store, voice, DPAPI"] --> I["Integration: 7<br/>agent loop, approvals, cancel, delegate, MCP stdio/http"]
     I --> M["Manual E2E: GUI + Kibborg 8091"]
     M --> V["Manual voice: русский WAV -> Whisper"]
     V --> R["Release build / smoke"]
@@ -45,7 +45,7 @@ running 16 tests ... 16 passed; 0 failed
 
 ```text
 cargo test -p davinci-core --test agent_loop
-3 passed
+5 passed
 ```
 
 | Тест | Сценарий | Результат |
@@ -53,6 +53,8 @@ cargo test -p davinci-core --test agent_loop
 | `agent_loop_executes_tool_and_verifies` | mock OpenAI SSE → tool call `system_info` → verify JSON → COMPLETED | pass |
 | `write_requires_approval_and_resumes` | `fs_write` → WAITING_APPROVAL → approve → файл записан → COMPLETED | pass |
 | `cancel_stops_task` | отмена во время выполнения | pass |
+| `orchestrator_delegates_to_worker` | delegate → child task → parent completed | pass |
+| `structured_output_roundtrip` | JSON-schema ответ | pass |
 
 ```text
 cargo test -p davinci-core --test mcp_stdio
@@ -126,7 +128,7 @@ CLI transcribe: 597 ms
 
 ## 8. Итог
 
-- 21 автоматический тест: 16 unit + 5 integration, все pass.
+- 23 автоматических теста: 16 unit + 7 integration, все pass.
 - Реальный локальный LLM, GUI, approvals, память, MCP, русский STT — проверены.
 - Release-сборка запускается и работает.
 - Продукт не объявляется полностью готовым по пунктам «installer/signing/полная локализация».

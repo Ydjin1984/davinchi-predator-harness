@@ -48,7 +48,7 @@ flowchart LR
 | 14 | GUI отражает runtime | ✅ | UI Automation: статус, план, TTFT, токены |
 | 15 | Рабочий Windows EXE | ✅ | `dist/DaVinchi-Dictator/DaVinchi.Desktop.exe` + `davinci.exe`, release проверен |
 | 16 | Нет закрытых Telegram-зависимостей | ✅ | в зависимостях нет Telegram |
-| 17 | Автотесты | ✅ | 16 unit + 5 integration (на момент отчёта) |
+| 17 | Автотесты | ✅ | 16 unit + 7 integration (на момент отчёта) |
 | 18 | Документация сборки/эксплуатации | ✅ | `BUILD.md`, `TEST_REPORT.md`, `BENCHMARKS.md` |
 
 ## 3. Что реально работает

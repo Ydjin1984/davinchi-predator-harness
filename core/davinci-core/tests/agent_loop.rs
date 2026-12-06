@@ -27,6 +27,19 @@ async fn mock_completions(Json(body): Json<Value>) -> Response {
         let text = "{\"complete\":true,\"reason\":\"цель достигнута\",\"missing\":[]}";
         sse.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{"content":text}}]})));
         sse.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{},"finish_reason":"stop"}]})));
+    } else if system.contains("Return JSON") {
+        let text = "{\"ok\":true}";
+        sse.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{"content":text}}]})));
+        sse.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{},"finish_reason":"stop"}]})));
+    } else if system.contains("Ты — Worker") {
+        sse.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{"content":"child done"}}]})));
+        sse.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{},"finish_reason":"stop"}]})));
+    } else if system.contains("DELEGATE-TEST") && !has_tool_result {
+        let args = json!({"agent_id":"worker","goal":"Выполни подзадачу"}).to_string();
+        sse.push_str(&format!("data: {}\n\n", json!({
+            "choices": [{"delta": {"tool_calls": [{"index":0,"id":"call_del","type":"function","function":{"name":"delegate","arguments":args}}]}}]
+        })));
+        sse.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})));
     } else if last_role == "tool" || has_tool_result {
         sse.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{"content":"Задача выполнена. Инструмент вернул результат."}}]})));
         sse.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{},"finish_reason":"stop"}]})));
@@ -136,4 +149,29 @@ async fn cancel_stops_task() {
     let _ = rt.cancel_task(&task.id);
     let done = wait_terminal(&rt, &task.id).await;
     assert!(matches!(done.status, TaskStatus::Cancelled | TaskStatus::Completed), "got {:?}", done.status);
+}
+#[tokio::test]
+async fn orchestrator_delegates_to_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = start_mock().await;
+    let path = test_config(dir.path(), base, "DELEGATE-TEST");
+    let rt = Runtime::new(path).await.unwrap();
+    let task = rt.start_task(None, "orchestrator", "Делегируй подзадачу").await.unwrap();
+    let done = wait_terminal(&rt, &task.id).await;
+    assert_eq!(done.status, TaskStatus::Completed, "parent: {:?}", done);
+    let children: Vec<_> = rt.store.list_tasks(100).unwrap().into_iter().filter(|t| t.parent_id.as_deref() == Some(task.id.as_str())).collect();
+    assert_eq!(children.len(), 1, "expected one delegated child");
+    assert_eq!(children[0].status, TaskStatus::Completed);
+    let messages = rt.store.messages_for_task(&done.id).unwrap();
+    assert!(messages.iter().any(|m| m.content.contains("child done")), "delegation result missing");
+}
+
+#[tokio::test]
+async fn structured_output_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = start_mock().await;
+    let path = test_config(dir.path(), base, "");
+    let rt = Runtime::new(path).await.unwrap();
+    let v = rt.structured_chat("kibborg", "mock-model", "Return JSON only", "test", serde_json::json!({"type":"object"})).await.unwrap();
+    assert_eq!(v["ok"], serde_json::json!(true));
 }
