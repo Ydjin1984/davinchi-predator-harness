@@ -42,6 +42,8 @@ cargo build --release -p davinci-cli
 dotnet publish desktop/DaVinchi.Desktop/DaVinchi.Desktop.csproj -c Release -r win-x64 --self-contained true -o dist/DaVinchi-Dictator
 Copy-Item target/release/davinci.exe dist/DaVinchi-Dictator/
 .\dist\DaVinchi-Dictator\DaVinchi.Desktop.exe
+# или установщик:
+.\dist\DaVinchi-Dictator-Setup.exe
 ```
 
 GUI сам поднимет runtime. Конфигурация: `%LOCALAPPDATA%\davinchi\DaVinchiDictator\data\config.json`. Подробности — [docs/BUILD.md](docs/BUILD.md).

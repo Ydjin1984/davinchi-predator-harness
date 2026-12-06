@@ -125,6 +125,7 @@ CLI transcribe: 597 ms
 | `task_events` | 6 событий, объекты с seq/kind |
 | Voice endpoint | 293 ms |
 | Markdown table/code | отрисованы |
+| Installer | silent install в `E:\Temp`, GUI запустилась, uninstall удалил каталог |
 
 ## 8. Итог
 

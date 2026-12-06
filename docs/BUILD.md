@@ -142,4 +142,3 @@ dotnet build desktop/DaVinchi.Desktop/DaVinchi.Desktop.csproj
 - Portable: заменить каталог `dist/DaVinchi-Dictator`; данные остаются в `%LOCALAPPDATA%\davinchi\DaVinchiDictator`.
 - Полное удаление: закрыть трей, удалить каталог приложения и каталог данных.
 - Секреты удаляются вместе с SQLite; DPAPI-шифртекст без пользователя не читается.
-

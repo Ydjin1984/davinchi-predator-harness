@@ -26,7 +26,7 @@ flowchart LR
 | Голос | 90% | запись/VAD/whisper; TTS опционален |
 | Windows | 75% | clipboard/окна/скриншот/UIA через PowerShell |
 | Документация | 90% | BUILD/TEST/BENCH в этом каталоге |
-| Installer | 60% | portable zip 77.3 MB; Inno Setup скрипт есть, iscc не установлен |
+| Installer | 100% | `dist/DaVinchi-Dictator-Setup.exe` 53.3 MB, silent install/uninstall проверены |
 
 ## 2. Критерии приёмки ТЗ
 
@@ -89,7 +89,7 @@ flowchart LR
 
 - [x] Release publish GUI + backend в `dist/`, проверить запуск.
 - [ ] Проверить на чистом профиле Windows без .NET SDK.
-- [ ] Inno Setup installer + portable zip.
+- [x] Inno Setup installer + portable zip.
 - [ ] Полная локализация RU/EN через ресурсы.
 - [ ] SSE MCP mock test.
 - [ ] Benchmark scheduler и MCP latency.

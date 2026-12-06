@@ -31,7 +31,7 @@ flowchart LR
 - Avalonia GUI: чат, задачи, память, MCP, инструменты, агенты, провайдеры, голос, мониторинг, журнал, настройки; Markdown, tray, PTT.
 - 16 unit + 7 integration тестов.
 - Документация: UPSTREAM_ANALYSIS, ARCHITECTURE, PORTING_MAP, IMPLEMENTATION_STATUS, BUILD, TEST_REPORT, BENCHMARKS.
-- Portable build scripts и Inno Setup заготовка.
+- Portable zip 77.3 MB и установщик Inno Setup 53.3 MB; silent install/uninstall проверены.
 
 ### Changed
 

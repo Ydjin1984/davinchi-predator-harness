@@ -6,11 +6,11 @@
 #define AppExe "DaVinchi.Desktop.exe"
 
 [Setup]
-AppId={{7A8E5C1B-2F4D-4D9A-9C3E-DAVINCHI0001}
+AppId={{8F1C2D3A-7B4E-4C9A-9E21-6D5A0B3C7E42}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
-DefaultDirName={autopf}\{#AppName}
+DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 OutputDir=..\dist
 OutputBaseFilename=DaVinchi-Dictator-Setup
@@ -18,6 +18,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
 
 [Files]
 Source: "..\dist\DaVinchi-Dictator\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs
