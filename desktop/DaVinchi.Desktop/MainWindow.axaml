@@ -33,6 +33,35 @@
       <Setter Property="Padding" Value="9,3" />
       <Setter Property="Background" Value="#1A2130" />
     </Style>
+    <Style Selector="Border.action">
+      <Setter Property="Background" Value="#101720" />
+      <Setter Property="BorderBrush" Value="#1E2A3A" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Padding" Value="8" />
+      <Setter Property="Margin" Value="0,0,0,6" />
+    </Style>
+    <Style Selector="Border.action.running">
+      <Setter Property="BorderBrush" Value="#315C8A" />
+    </Style>
+    <Style Selector="Border.action.ok">
+      <Setter Property="BorderBrush" Value="#1F6B4F" />
+    </Style>
+    <Style Selector="Border.action.error">
+      <Setter Property="BorderBrush" Value="#7A2C35" />
+    </Style>
+    <Style Selector="Border.chip">
+      <Setter Property="Background" Value="#141B25" />
+      <Setter Property="BorderBrush" Value="#243044" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="Padding" Value="7,3" />
+      <Setter Property="Margin" Value="0,0,4,4" />
+    </Style>
+    <Style Selector="Border.chip.used">
+      <Setter Property="Background" Value="#10241D" />
+      <Setter Property="BorderBrush" Value="#2E7A5C" />
+    </Style>
   </Window.Styles>
 
   <Grid RowDefinitions="58,*,30">
@@ -69,32 +98,65 @@
     <!-- body -->
     <Grid Grid.Row="1" x:Name="BodyGrid">
       <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="252" />
+        <ColumnDefinition Width="340" />
         <ColumnDefinition Width="*" />
-        <ColumnDefinition Width="400" />
+        <ColumnDefinition Width="360" />
       </Grid.ColumnDefinitions>
       <!-- left -->
       <Border Grid.Column="0" x:Name="SidebarPanel" Background="#0D1015" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,1,0">
-        <Grid RowDefinitions="Auto,*,Auto" Margin="12,14">
-          <StackPanel Grid.Row="0" Spacing="6">
-            <TextBlock Text="СЕССИИ" Classes="label" Margin="4,0,0,2" />
-            <Button Content="+ Новая сессия" Classes="accent" HorizontalAlignment="Stretch" Click="OnNewChatClick" />
-          </StackPanel>
-          <ListBox Grid.Row="1" x:Name="SessionsList" Margin="0,10" SelectionChanged="OnSessionSelected" />
-          <StackPanel Grid.Row="2" Spacing="2">
-            <Border Height="1" Background="{DynamicResource Line}" Margin="0,6,0,8" />
-            <Button x:Name="NavChat" Content="◈  Чат" Classes="nav active" Tag="chat" Click="OnNavClick" />
-            <Button x:Name="NavTasks" Content="▤  Задачи" Classes="nav" Tag="tasks" Click="OnNavClick" />
-            <Button x:Name="NavMemory" Content="◉  Память" Classes="nav" Tag="memory" Click="OnNavClick" />
-            <Button x:Name="NavMcp" Content="⬡  MCP-серверы" Classes="nav" Tag="mcp" Click="OnNavClick" />
-            <Button x:Name="NavTools" Content="⌘  Инструменты" Classes="nav" Tag="tools" Click="OnNavClick" />
-            <Button x:Name="NavAgents" Content="◫  Агенты" Classes="nav" Tag="agents" Click="OnNavClick" />
-            <Button x:Name="NavProviders" Content="◎  LLM-провайдеры" Classes="nav" Tag="providers" Click="OnNavClick" />
-            <Button x:Name="NavVoice" Content="◍  Голос" Classes="nav" Tag="voice" Click="OnNavClick" />
-            <Button x:Name="NavMonitor" Content="▥  Мониторинг" Classes="nav" Tag="monitor" Click="OnNavClick" />
-            <Button x:Name="NavLog" Content="≣  Журнал" Classes="nav" Tag="log" Click="OnNavClick" />
-            <Button x:Name="NavSettings" Content="⚙  Настройки" Classes="nav" Tag="settings" Click="OnNavClick" />
-            <TextBlock x:Name="SidebarStatus" Text="runtime: —" FontSize="10" Classes="muted" Margin="6,8,0,0" />
+        <Grid RowDefinitions="Auto,Auto,*,Auto" Margin="12,12,12,10">
+          <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="4,0,0,0">
+            <TextBlock Text="СЕССИИ" Classes="label" VerticalAlignment="Center" />
+            <Button Grid.Column="1" Content="+" Classes="ghost" Width="28" Height="22" Padding="0" FontSize="14"
+                    Click="OnNewChatClick" ToolTip.Tip="Новый чат" />
+          </Grid>
+          <ListBox Grid.Row="1" x:Name="SessionsList" Margin="0,6,0,8" MaxHeight="150" SelectionChanged="OnSessionSelected" />
+
+          <Grid Grid.Row="2" RowDefinitions="Auto,Auto,Auto,*">
+            <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" Margin="4,2,0,6">
+              <TextBlock Text="ЛЕНТА ДЕЙСТВИЙ" Classes="label" VerticalAlignment="Center" />
+              <Button Grid.Column="1" x:Name="ActionExpandButton" Content="⇕" Classes="ghost" Width="26" Height="22" Padding="0" FontSize="11"
+                      Click="OnToggleActionsClick" ToolTip.Tip="Развернуть или свернуть все действия" />
+              <Button Grid.Column="2" x:Name="ActionClearButton" Content="✕" Classes="ghost" Width="26" Height="22" Padding="0" FontSize="11"
+                      Click="OnClearActionsClick" ToolTip.Tip="Очистить ленту действий" />
+            </Grid>
+            <StackPanel Grid.Row="1" Spacing="2" Margin="4,0,4,8">
+              <TextBlock Text="ТЕКУЩАЯ ЗАДАЧА" Classes="label" />
+              <TextBlock x:Name="TaskGoalText" Text="Нет активной задачи" FontSize="11" TextWrapping="Wrap" MaxHeight="52"
+                         TextTrimming="CharacterEllipsis" Foreground="#C8D0DC" />
+            </StackPanel>
+            <Border Grid.Row="2" x:Name="PlanBlock" IsVisible="False" Classes="toolcard" Padding="8" Margin="0,0,0,8">
+              <StackPanel Spacing="4">
+                <TextBlock Text="ПЛАН" Classes="label" />
+                <StackPanel x:Name="PlanList" Spacing="3" />
+              </StackPanel>
+            </Border>
+            <Grid Grid.Row="3">
+              <ScrollViewer x:Name="ActivityScroll" VerticalScrollBarVisibility="Auto" Margin="0,2,0,0">
+                <StackPanel x:Name="ActivityFeed" Spacing="0" />
+              </ScrollViewer>
+              <TextBlock x:Name="ActivityEmpty" Text="Действия появятся здесь: команда, ответ, время и токены."
+                         FontSize="10" Classes="muted" TextWrapping="Wrap" Margin="4,2,10,0"
+                         VerticalAlignment="Top" IsHitTestVisible="False" />
+            </Grid>
+          </Grid>
+
+          <StackPanel Grid.Row="3" Spacing="3" Margin="0,8,0,0">
+            <Border Height="1" Background="{DynamicResource Line}" Margin="0,2,0,6" />
+            <Grid ColumnDefinitions="*,*,*" RowDefinitions="Auto,Auto,Auto,Auto" ColumnSpacing="4" RowSpacing="2">
+              <Button Grid.Row="0" Grid.Column="0" x:Name="NavChat" Content="◈  Чат" Classes="nav active" Tag="chat" Click="OnNavClick" />
+              <Button Grid.Row="0" Grid.Column="1" x:Name="NavTasks" Content="▤  Задачи" Classes="nav" Tag="tasks" Click="OnNavClick" />
+              <Button Grid.Row="0" Grid.Column="2" x:Name="NavMemory" Content="◉  Память" Classes="nav" Tag="memory" Click="OnNavClick" />
+              <Button Grid.Row="1" Grid.Column="0" x:Name="NavMcp" Content="⬡  MCP" Classes="nav" Tag="mcp" Click="OnNavClick" />
+              <Button Grid.Row="1" Grid.Column="1" x:Name="NavTools" Content="⌘  Инструменты" Classes="nav" Tag="tools" Click="OnNavClick" />
+              <Button Grid.Row="1" Grid.Column="2" x:Name="NavAgents" Content="◫  Агенты" Classes="nav" Tag="agents" Click="OnNavClick" />
+              <Button Grid.Row="2" Grid.Column="0" x:Name="NavProviders" Content="◎  LLM" Classes="nav" Tag="providers" Click="OnNavClick" />
+              <Button Grid.Row="2" Grid.Column="1" x:Name="NavVoice" Content="◍  Голос" Classes="nav" Tag="voice" Click="OnNavClick" />
+              <Button Grid.Row="2" Grid.Column="2" x:Name="NavMonitor" Content="▥  Монитор" Classes="nav" Tag="monitor" Click="OnNavClick" />
+              <Button Grid.Row="3" Grid.Column="0" x:Name="NavLog" Content="≣  Журнал" Classes="nav" Tag="log" Click="OnNavClick" />
+              <Button Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2" x:Name="NavSettings" Content="⚙  Настройки" Classes="nav" Tag="settings" Click="OnNavClick" />
+            </Grid>
+            <TextBlock x:Name="SidebarStatus" Text="runtime: —" FontSize="10" Classes="muted" Margin="6,6,0,0" />
           </StackPanel>
         </Grid>
       </Border>
@@ -340,73 +402,96 @@
         </Grid>
       </Grid>
 
-      <!-- right task panel -->
+      <!-- right service panel -->
       <Border Grid.Column="2" Background="#0D1015" BorderBrush="{DynamicResource Line}" BorderThickness="1,0,0,0">
-        <Grid RowDefinitions="Auto,Auto,*,Auto,Auto,Auto" Margin="14,14">
+        <Grid RowDefinitions="Auto,*,Auto,Auto" Margin="14,14,14,10">
           <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
             <StackPanel Spacing="2">
-              <TextBlock Text="ВЫПОЛНЕНИЕ ЗАДАЧИ" Classes="label" />
-              <TextBlock x:Name="TaskGoalText" Text="Нет активной задачи" Classes="h2" TextWrapping="Wrap" MaxHeight="70" TextTrimming="CharacterEllipsis" />
+              <TextBlock Text="СЛУЖЕБНЫЕ ДАННЫЕ" Classes="label" />
+              <TextBlock Text="Контекст, скорость, MCP и скиллы" FontSize="10" Classes="muted" />
             </StackPanel>
             <Border Grid.Column="1" Classes="badge" VerticalAlignment="Top">
               <TextBlock x:Name="TaskStatusText" Text="IDLE" FontSize="11" />
             </Border>
           </Grid>
 
-          <StackPanel Grid.Row="1" Spacing="7" Margin="0,12,0,0">
-            <Grid ColumnDefinitions="Auto,*,Auto">
-              <TextBlock Text="Контекст" Classes="label" />
-              <TextBlock Grid.Column="1" x:Name="ContextText" Text="—" Classes="muted" FontSize="10" HorizontalAlignment="Right" />
-              <TextBlock Grid.Column="2" x:Name="ContextRemainingText" Text="" Classes="muted" FontSize="10" Margin="8,0,0,0" />
-            </Grid>
-            <ProgressBar x:Name="ContextBar" Minimum="0" Maximum="100" Value="0" />
-            <Grid ColumnDefinitions="*,Auto" Margin="0,2,0,0">
-              <TextBlock x:Name="ContextDetail" Text="" Classes="muted" FontSize="9" TextWrapping="Wrap" />
-            </Grid>
-            <Grid ColumnDefinitions="*,*,*" Margin="0,4,0,0">
-              <StackPanel>
-                <TextBlock Text="TTFT / PREFILL" Classes="label" />
-                <TextBlock x:Name="MetricTtft" Text="—" FontSize="12" />
+          <ScrollViewer Grid.Row="1" Margin="0,12,0,0" VerticalScrollBarVisibility="Auto">
+            <StackPanel Spacing="14">
+              <StackPanel Spacing="6">
+                <Grid ColumnDefinitions="Auto,*,Auto">
+                  <TextBlock Text="КОНТЕКСТ" Classes="label" />
+                  <TextBlock Grid.Column="1" x:Name="ContextText" Text="—" Classes="muted" FontSize="10" HorizontalAlignment="Right" />
+                  <TextBlock Grid.Column="2" x:Name="ContextRemainingText" Text="" Classes="muted" FontSize="10" Margin="8,0,0,0" />
+                </Grid>
+                <ProgressBar x:Name="ContextBar" Minimum="0" Maximum="100" Value="0" />
+                <TextBlock x:Name="ContextDetail" Text="" Classes="muted" FontSize="9" TextWrapping="Wrap" />
               </StackPanel>
-              <StackPanel Grid.Column="1">
-                <TextBlock Text="PROMPT TOK/S" Classes="label" />
-                <TextBlock x:Name="MetricPromptTps" Text="—" FontSize="12" />
-              </StackPanel>
-              <StackPanel Grid.Column="2">
-                <TextBlock Text="GEN TOK/S" Classes="label" />
-                <TextBlock x:Name="MetricGenTps" Text="—" FontSize="12" />
-              </StackPanel>
-            </Grid>
-            <Grid ColumnDefinitions="*,*,*" Margin="0,6,0,0">
-              <StackPanel>
-                <TextBlock Text="ОТПРАВЛЕНО" Classes="label" />
-                <TextBlock x:Name="MetricInput" Text="—" FontSize="12" />
-              </StackPanel>
-              <StackPanel Grid.Column="1">
-                <TextBlock Text="ПОЛУЧЕНО" Classes="label" />
-                <TextBlock x:Name="MetricOutput" Text="—" FontSize="12" />
-              </StackPanel>
-              <StackPanel Grid.Column="2">
-                <TextBlock Text="ВСЕГО IN / OUT" Classes="label" />
-                <TextBlock x:Name="MetricTotals" Text="—" FontSize="12" />
-              </StackPanel>
-            </Grid>
-          </StackPanel>
 
-          <ScrollViewer Grid.Row="2" Margin="0,10,0,0">
-            <StackPanel Spacing="12">
+              <Border Height="1" Background="{DynamicResource Line}" />
+
               <StackPanel Spacing="6">
-                <TextBlock Text="ПЛАН" Classes="label" />
-                <StackPanel x:Name="PlanList" Spacing="4" />
+                <TextBlock Text="СКОРОСТЬ" Classes="label" />
+                <Grid ColumnDefinitions="*,*,*">
+                  <StackPanel>
+                    <TextBlock Text="TTFT / PREFILL" Classes="label" />
+                    <TextBlock x:Name="MetricTtft" Text="—" FontSize="13" />
+                  </StackPanel>
+                  <StackPanel Grid.Column="1">
+                    <TextBlock Text="PROMPT TOK/S" Classes="label" />
+                    <TextBlock x:Name="MetricPromptTps" Text="—" FontSize="13" />
+                  </StackPanel>
+                  <StackPanel Grid.Column="2">
+                    <TextBlock Text="GEN TOK/S" Classes="label" />
+                    <TextBlock x:Name="MetricGenTps" Text="—" FontSize="13" />
+                  </StackPanel>
+                </Grid>
               </StackPanel>
+
+              <Border Height="1" Background="{DynamicResource Line}" />
+
               <StackPanel Spacing="6">
-                <TextBlock Text="ВЫЗОВЫ ИНСТРУМЕНТОВ" Classes="label" />
-                <StackPanel x:Name="ToolLog" Spacing="0" />
+                <TextBlock Text="ТОКЕНЫ" Classes="label" />
+                <Grid ColumnDefinitions="*,*,*">
+                  <StackPanel>
+                    <TextBlock Text="ОТПРАВЛЕНО" Classes="label" />
+                    <TextBlock x:Name="MetricInput" Text="—" FontSize="13" />
+                  </StackPanel>
+                  <StackPanel Grid.Column="1">
+                    <TextBlock Text="ПОЛУЧЕНО" Classes="label" />
+                    <TextBlock x:Name="MetricOutput" Text="—" FontSize="13" />
+                  </StackPanel>
+                  <StackPanel Grid.Column="2">
+                    <TextBlock Text="ВСЕГО IN / OUT" Classes="label" />
+                    <TextBlock x:Name="MetricTotals" Text="—" FontSize="12" />
+                  </StackPanel>
+                </Grid>
+              </StackPanel>
+
+              <Border Height="1" Background="{DynamicResource Line}" />
+
+              <StackPanel Spacing="6">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Text="MCP-СЕРВЕРЫ" Classes="label" />
+                  <TextBlock Grid.Column="1" x:Name="McpSummaryText" Text="—" Classes="muted" FontSize="9" />
+                </Grid>
+                <StackPanel x:Name="McpSummaryList" Spacing="3" />
+              </StackPanel>
+
+              <Border Height="1" Background="{DynamicResource Line}" />
+
+              <StackPanel Spacing="6">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Text="СКИЛЛЫ" Classes="label" />
+                  <TextBlock Grid.Column="1" x:Name="SkillSummaryText" Text="—" Classes="muted" FontSize="9" />
+                </Grid>
+                <WrapPanel x:Name="SkillChips" />
+                <TextBlock Text="Использованные в этом диалоге скиллы подсвечены; остальные доступны агенту."
+                           FontSize="9" Classes="muted" TextWrapping="Wrap" />
               </StackPanel>
             </StackPanel>
           </ScrollViewer>
 
-          <Border Grid.Row="3" x:Name="ApprovalPanel" IsVisible="False" Classes="card" Background="#1D1416" BorderBrush="#5A2028" Padding="10" Margin="0,8,0,0">
+          <Border Grid.Row="2" x:Name="ApprovalPanel" IsVisible="False" Classes="card" Background="#1D1416" BorderBrush="#5A2028" Padding="10" Margin="0,8,0,0">
             <StackPanel Spacing="6">
               <TextBlock Text="ТРЕБУЕТСЯ ПОДТВЕРЖДЕНИЕ" Classes="label" Foreground="{DynamicResource Amber}" />
               <TextBlock x:Name="ApprovalText" Text="" TextWrapping="Wrap" FontSize="12" />
@@ -417,16 +502,14 @@
             </StackPanel>
           </Border>
 
-          <StackPanel Grid.Row="4" Spacing="6" Margin="0,10,0,0">
+          <StackPanel Grid.Row="3" Spacing="5" Margin="0,10,0,0">
             <Grid ColumnDefinitions="*,*,*" ColumnSpacing="6">
               <Button Grid.Column="0" x:Name="PauseButton" Content="Пауза" IsEnabled="False" Click="OnPauseClick" />
               <Button Grid.Column="1" x:Name="ResumeButton" Content="Продолжить" IsEnabled="False" Click="OnResumeClick" />
               <Button Grid.Column="2" Content="Стоп" Classes="accent" Click="OnStopClick" />
             </Grid>
             <TextBlock x:Name="AgentStateText" Text="Оркестратор: ожидание" FontSize="10" Classes="muted" />
-          </StackPanel>
-
-          <StackPanel Grid.Row="5" Spacing="2" Margin="0,8,0,0">
+            <Border Height="1" Background="{DynamicResource Line}" Margin="0,3,0,3" />
             <CheckBox x:Name="AutoApproveCheck"
                       Content="Разрешать всё без подтверждений (нон-стоп)"
                       FontSize="11"

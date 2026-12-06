@@ -143,7 +143,9 @@ impl Runtime {
     fn emit(&self, kind: impl Into<String>, task_id: Option<String>, session_id: Option<String>, data: Value) {
         let kind = kind.into();
         let ev = self.events.publish(kind.clone(), task_id, session_id, data);
-        if !kind.ends_with(".delta") && kind != "context.usage" && kind != "task.usage" {
+        // Deltas are too large to persist; everything else (including token
+        // usage) is kept so the GUI can rebuild the action feed from history.
+        if !kind.ends_with(".delta") {
             let _ = self.store.add_event(&self.events.to_task_event(&ev));
         }
     }
@@ -765,7 +767,8 @@ impl Runtime {
             Decision::Allow => {
                 let ctx = self.tool_context(task);
                 self.emit("tool.started", Some(task.id.clone()), Some(task.session_id.clone()), json!({
-                    "tool": call.name, "arguments": call.arguments, "call_id": call.id
+                    "tool": call.name, "arguments": call.arguments, "call_id": call.id,
+                    "arguments_tokens": estimate_tokens(&call.arguments.to_string())
                 }));
                 let started = std::time::Instant::now();
                 let result = tokio::time::timeout(
@@ -781,7 +784,8 @@ impl Runtime {
                 let latency = started.elapsed().as_millis() as u64;
                 self.emit("tool.finished", Some(task.id.clone()), Some(task.session_id.clone()), json!({
                     "tool": call.name, "is_error": out.is_error, "output": truncate_text(&out.content, 2000),
-                    "latency_ms": latency, "call_id": call.id
+                    "latency_ms": latency, "call_id": call.id,
+                    "result_tokens": estimate_tokens(&out.content), "result_chars": out.content.chars().count()
                 }));
                 self.store.audit("agent", &format!("tool.{}", call.name), call.arguments.clone(), if out.is_error { "error" } else { "ok" })?;
                 Ok(ToolExec::Done(out))
@@ -831,12 +835,23 @@ impl Runtime {
                 return Ok(());
             };
             let ctx = self.tool_context(task);
-            self.emit("tool.started", Some(task.id.clone()), Some(task.session_id.clone()), json!({"tool": pending.call.name, "arguments": pending.call.arguments, "call_id": pending.call.id}));
-            match tokio::time::timeout(std::time::Duration::from_secs(180), tool.execute(&ctx, pending.call.arguments.clone())).await {
+            self.emit("tool.started", Some(task.id.clone()), Some(task.session_id.clone()), json!({
+                "tool": pending.call.name, "arguments": pending.call.arguments, "call_id": pending.call.id,
+                "arguments_tokens": estimate_tokens(&pending.call.arguments.to_string())
+            }));
+            let started = std::time::Instant::now();
+            let out = match tokio::time::timeout(std::time::Duration::from_secs(180), tool.execute(&ctx, pending.call.arguments.clone())).await {
                 Ok(Ok(out)) => out,
                 Ok(Err(e)) => ToolOutput::err(format!("Ошибка инструмента: {e}")),
                 Err(_) => ToolOutput::err("Инструмент превысил таймаут 180 секунд"),
-            }
+            };
+            let latency = started.elapsed().as_millis() as u64;
+            self.emit("tool.finished", Some(task.id.clone()), Some(task.session_id.clone()), json!({
+                "tool": pending.call.name, "is_error": out.is_error, "output": truncate_text(&out.content, 2000),
+                "latency_ms": latency, "call_id": pending.call.id,
+                "result_tokens": estimate_tokens(&out.content), "result_chars": out.content.chars().count()
+            }));
+            out
         } else {
             ToolOutput::err("Пользователь отклонил выполнение инструмента.")
         };

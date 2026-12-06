@@ -36,6 +36,8 @@ flowchart LR
 | Computer use | UI Automation: windows_list, window_activate, ui_find/read/click/type/keys/wait |
 | Диагностика | кнопка Debug, live-журнал, файловые логи, переключение debug/trace |
 | Метрики | контекст used/left, prompt/generation tok/s, TTFT, отправлено/получено |
+| Лента действий | карточки инструментов: аргументы, результат, время, токены, контекст; восстановление из истории |
+| Служебная панель | контекст, скорость, токены, MCP-серверы, использованные скиллы |
 | API | Axum + SSE, токен, CLI |
 
 ## Скачать

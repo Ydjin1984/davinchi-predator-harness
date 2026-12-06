@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
@@ -39,7 +40,6 @@ public partial class MainWindow : Window
     private string? _approvalId;
     private SelectableTextBlock? _assistantText;
     private Border? _assistantBubble;
-    private readonly Dictionary<string, TextBlock> _toolCards = new();
     private readonly List<JsonElement> _tasks = new();
     private readonly List<JsonElement> _memories = new();
     private readonly List<JsonElement> _mcpServers = new();
@@ -61,11 +61,58 @@ public partial class MainWindow : Window
     private bool _sidebarCollapsed;
     private readonly List<string> _transcript = new();
 
+    // Action feed: one card per tool call plus short notes for task boundaries.
+    private readonly List<ActionCard> _actions = new();
+    private readonly Dictionary<string, ActionCard> _actionCards = new();
+    private readonly HashSet<string> _usedSkills = new();
+    private readonly List<string> _availableSkills = new();
+    private bool _actionsExpanded;
+    private bool _replayingActions;
+    private (long Input, long Output) _lastUsage;
+    private long _lastContextTotal;
+
+    // Streaming deltas are coalesced into a short timer tick. Updating a long
+    // SelectableTextBlock on every token saturates the UI thread and starves
+    // painting, so tool cards used to appear only when generation stopped.
+    private readonly StringBuilder _deltaBuffer = new();
+    private DispatcherTimer? _deltaTimer;
+    private DispatcherTimer? _actionTicker;
+
     private static readonly JsonSerializerOptions DisplayJson = new()
     {
         WriteIndented = true,
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
+
+    private sealed class ActionCard
+    {
+        public string CallId = "";
+        public string Tool = "";
+        public string Args = "";
+        public string Output = "";
+        public bool IsError;
+        public bool Finished;
+        public long LatencyMs;
+        public long InTokens;
+        public long OutTokens;
+        public long ArgTokens;
+        public long ResultTokens;
+        public long ContextTotal;
+        public bool Live;
+        public DateTime StartedAt = DateTime.UtcNow;
+        public bool Expanded;
+        public Border Root = null!;
+        public TextBlock Header = null!;
+        public TextBlock Duration = null!;
+        public TextBlock Summary = null!;
+        public TextBlock Meta = null!;
+        public TextBlock Preview = null!;
+        public Border Body = null!;
+        public TextBlock ArgsTitle = null!;
+        public SelectableTextBlock ArgsText = null!;
+        public TextBlock ResultTitle = null!;
+        public SelectableTextBlock ResultText = null!;
+    }
 
     public MainWindow()
     {
@@ -75,6 +122,11 @@ public partial class MainWindow : Window
         DebugLog.Init(logDir);
         DebugLog.Write("INFO", "MainWindow constructing");
         InitializeComponent();
+        _deltaTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
+        _deltaTimer.Tick += (_, _) => FlushAssistantDelta();
+        _actionTicker = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+        _actionTicker.Tick += (_, _) => UpdateRunningDurations();
+        _actionTicker.Start();
         Icon = new WindowIcon(Avalonia.Platform.AssetLoader.Open(new Uri("avares://DaVinchi.Desktop/Assets/app.ico")));
         var assembly = typeof(MainWindow).Assembly;
         var version = assembly.GetName().Version?.ToString(3) ?? "0.1.0";
@@ -214,6 +266,8 @@ public partial class MainWindow : Window
             await LoadAgentsAsync();
             await LoadSessionsAsync();
             await LoadTasksAsync();
+            await LoadSkillsAsync();
+            await LoadMcpSummaryAsync();
             await RefreshStateAsync();
             await LoadConfigAsync(_cts.Token);
             await LoadLogAsync();
@@ -278,21 +332,33 @@ public partial class MainWindow : Window
                     SetAssistantText(c.GetString() ?? "");
                 break;
             case "tool.started":
-                AddToolCard(S(data, "call_id"), S(data, "tool"), data.TryGetProperty("arguments", out var a) ? a.ToString() : "", false);
+                AddActionFromEvent(data);
                 break;
             case "tool.finished":
-                UpdateToolCard(S(data, "call_id"), S(data, "output"), data.TryGetProperty("is_error", out var ie) && ie.ValueKind == JsonValueKind.True, data.TryGetProperty("latency_ms", out var lm) ? lm.GetInt64() : 0);
+                FinishActionFromEvent(data);
+                break;
+            case "tool.result":
+                ResultActionFromEvent(data);
                 break;
             case "task.plan":
                 RenderPlan(data.TryGetProperty("plan", out var pl) ? pl : default);
                 break;
             case "task.usage":
                 UpdateUsage(data);
+                _lastUsage = ((long)Num(data, "input_tokens"), (long)Num(data, "output_tokens"));
                 break;
             case "context.usage":
-                if (data.TryGetProperty("report", out var rep)) UpdateContext(rep);
+                if (data.TryGetProperty("report", out var rep))
+                {
+                    UpdateContext(rep);
+                    _lastContextTotal = (long)Num(rep, "total_tokens");
+                }
+                break;
+            case "task.created":
+                AddActionNote($"{DateTime.Now:HH:mm:ss}  ▶ задача запущена", "#7C8AA0");
                 break;
             case "approval.requested":
+                AddActionNote($"{DateTime.Now:HH:mm:ss}  ⏸ подтверждение: {S(data, "tool")}", "#F59E0B");
                 _approvalId = S(data, "approval_id");
                 ApprovalText.Text = $"Инструмент: {S(data, "tool")}\n{S(data, "reason")}\nАргументы: {Shorten(data.TryGetProperty("arguments", out var ar) ? ar.ToString() : "", 500)}";
                 ApprovalPanel.IsVisible = true;
@@ -301,6 +367,7 @@ public partial class MainWindow : Window
                 SetTaskStatus(S(data, "status"));
                 break;
             case "task.completed":
+                AddActionNote($"{DateTime.Now:HH:mm:ss}  ✓ задача завершена", "#34D399");
                 SetTaskStatus("COMPLETED");
                 SetAssistantText(S(data, "result"));
                 FinishStreaming();
@@ -309,16 +376,19 @@ public partial class MainWindow : Window
                 _ = RefreshStateAsync();
                 break;
             case "task.failed":
+                AddActionNote($"{DateTime.Now:HH:mm:ss}  ✕ ошибка: {Shorten(S(data, "error"), 160)}", "#F87171");
                 SetTaskStatus("FAILED");
                 AddSystemBubble("Ошибка: " + S(data, "error"));
                 FinishStreaming();
                 break;
             case "task.blocked":
+                AddActionNote($"{DateTime.Now:HH:mm:ss}  ⛔ {Shorten(S(data, "reason"), 160)}", "#F59E0B");
                 SetTaskStatus("BLOCKED");
                 AddSystemBubble("Задача заблокирована: " + S(data, "reason"));
                 FinishStreaming();
                 break;
             case "task.cancelled":
+                AddActionNote($"{DateTime.Now:HH:mm:ss}  ■ задача остановлена", "#F59E0B");
                 SetTaskStatus("CANCELLED");
                 AddSystemBubble("Задача остановлена пользователем.");
                 FinishStreaming();
@@ -421,14 +491,17 @@ public partial class MainWindow : Window
         }
         MessagesPanel.Children.Clear();
         _transcript.Clear();
+        _deltaBuffer.Clear();
+        _deltaTimer?.Stop();
+        _assistantRaw = "";
         _assistantText = null;
         _assistantBubble = null;
         ResetConversationMetrics();
         TaskGoalText.Text = "Нет активной задачи";
         SetTaskStatus("IDLE");
         PlanList.Children.Clear();
-        ToolLog.Children.Clear();
-        _toolCards.Clear();
+        PlanBlock.IsVisible = false;
+        ClearActivityFeed();
         ApprovalPanel.IsVisible = false;
         _approvalId = null;
         if (detail.TryGetProperty("messages", out var messages) && messages.ValueKind == JsonValueKind.Array)
@@ -436,13 +509,12 @@ public partial class MainWindow : Window
             foreach (var m in messages.EnumerateArray())
             {
                 var role = S(m, "role");
-                var content = S(m, "content");
-                if (role == "tool")
-                    AddToolResultBubble(S(m, "name", "tool"), content);
-                else
-                    AddMessageBubble(role, content);
+                // Tool traffic lives in the action feed, not in the chat.
+                if (role == "tool") continue;
+                AddMessageBubble(role, S(m, "content"));
             }
         }
+        await LoadSessionActivityAsync(id);
         ScrollToEnd();
     }
 
@@ -481,8 +553,7 @@ public partial class MainWindow : Window
             _approvalId = null;
             ApprovalPanel.IsVisible = false;
             PlanList.Children.Clear();
-            ToolLog.Children.Clear();
-            _toolCards.Clear();
+            PlanBlock.IsVisible = false;
             SetTaskStatus("PLANNING");
             _streaming = true;
             SendButton.IsEnabled = false;
@@ -540,6 +611,8 @@ public partial class MainWindow : Window
         _draftChat = true;
         _approvalId = null;
         _transcript.Clear();
+        _deltaBuffer.Clear();
+        _deltaTimer?.Stop();
         _assistantRaw = "";
         _assistantText = null;
         _assistantBubble = null;
@@ -552,8 +625,8 @@ public partial class MainWindow : Window
         ChatTitle.Text = "Новый диалог";
         ChatSubtitle.Text = "Агентный runtime · планирование · инструменты · проверка";
         PlanList.Children.Clear();
-        ToolLog.Children.Clear();
-        _toolCards.Clear();
+        PlanBlock.IsVisible = false;
+        ClearActivityFeed();
         TaskGoalText.Text = "Нет активной задачи";
         SetTaskStatus("IDLE");
         ApprovalPanel.IsVisible = false;
@@ -609,14 +682,30 @@ public partial class MainWindow : Window
     private void AppendAssistant(string delta)
     {
         if (string.IsNullOrEmpty(delta)) return;
+        _deltaBuffer.Append(delta);
         if (_assistantText == null) StartAssistantBubble();
-        _assistantRaw += delta;
-        _assistantText!.Text = (_assistantText.Text ?? "") + delta;
+        if (_deltaTimer is { IsEnabled: false }) _deltaTimer.Start();
+    }
+
+    private void FlushAssistantDelta()
+    {
+        if (_deltaBuffer.Length == 0)
+        {
+            _deltaTimer?.Stop();
+            return;
+        }
+        var chunk = _deltaBuffer.ToString();
+        _deltaBuffer.Clear();
+        if (_assistantText == null) StartAssistantBubble();
+        _assistantRaw += chunk;
+        _assistantText!.Text = (_assistantText.Text ?? "") + chunk;
         ScrollToEnd();
     }
 
     private void SetAssistantText(string text)
     {
+        _deltaBuffer.Clear();
+        _deltaTimer?.Stop();
         if (string.IsNullOrEmpty(text)) return;
         if (_assistantBubble == null) StartAssistantBubble();
         _assistantRaw = text;
@@ -729,55 +818,578 @@ public partial class MainWindow : Window
         CopyToClipboard(string.Join("\n\n", _transcript));
     }
 
-    private void AddToolResultBubble(string name, string text)
+    // ---------------- action feed ----------------
+
+    private static long EstimateTokensLocal(string? text)
     {
-        var card = new Border
+        if (string.IsNullOrEmpty(text)) return 0;
+        long cyrillic = 0, other = 0, words = 0;
+        var inWord = false;
+        foreach (var ch in text)
         {
-            Classes = { "toolcard" },
-            Child = new StackPanel
+            if (char.IsLetter(ch))
             {
-                Spacing = 4,
-                Children =
-                {
-                    new TextBlock { Text = "TOOL · " + name, FontSize = 10, FontWeight = FontWeight.SemiBold, Foreground = Brush.Parse("#60A5FA") },
-                    new SelectableTextBlock { Text = Shorten(text, 3000), TextWrapping = TextWrapping.Wrap, FontSize = 11, Foreground = Brush.Parse("#AEB8C8") }
-                }
+                if (!inWord) { words++; inWord = true; }
+                if (ch >= '\u0400' && ch <= '\u04FF') cyrillic++; else other++;
             }
-        };
-        MessagesPanel.Children.Add(card);
+            else inWord = false;
+        }
+        var chars = cyrillic / 2.7 + other / 4.0;
+        var wordPart = words * 1.35;
+        return (long)Math.Ceiling((chars + wordPart) / 2.0) + 4;
     }
 
-    private void AddToolCard(string callId, string tool, string args, bool isError)
+    private static string ActionDuration(long ms)
     {
-        var body = new SelectableTextBlock { Text = "выполняется…", TextWrapping = TextWrapping.Wrap, FontSize = 11, Foreground = Brush.Parse("#8D97AA") };
-        var card = new Border
-        {
-            Classes = { "toolcard" },
-            Child = new StackPanel
-            {
-                Spacing = 4,
-                Children =
-                {
-                    new TextBlock { Text = "TOOL · " + tool + (isError ? " · ERROR" : ""), FontSize = 10, FontWeight = FontWeight.SemiBold, Foreground = isError ? Brush.Parse("#F87171") : Brush.Parse("#60A5FA") },
-                    new TextBlock { Text = Shorten(args, 240), FontSize = 10, Foreground = Brush.Parse("#667085"), TextWrapping = TextWrapping.Wrap },
-                    body
-                }
-            }
-        };
-        ToolLog.Children.Add(card);
-        if (!string.IsNullOrEmpty(callId)) _toolCards[callId] = body;
-        ScrollTaskPanel();
+        if (ms <= 0) return "—";
+        return ms < 1000 ? $"{ms} ms" : $"{ms / 1000.0:0.0} s";
     }
 
-    private void UpdateToolCard(string callId, string output, bool isError, long latency)
+    private static string ActionSummary(string tool, string argsJson)
     {
-        if (string.IsNullOrEmpty(callId) || !_toolCards.TryGetValue(callId, out var tb)) return;
-        tb.Text = Shorten(output, 2400) + (latency > 0 ? $"\n({latency} ms)" : "");
-        tb.Foreground = isError ? Brush.Parse("#F87171") : Brush.Parse("#A7F3D0");
+        if (string.IsNullOrWhiteSpace(argsJson)) return "";
+        var trimmed = argsJson.Trim();
+        if (trimmed is "{}" or "[]" or "null") return "";
+        try
+        {
+            using var doc = JsonDocument.Parse(argsJson);
+            var a = doc.RootElement;
+            if (a.ValueKind != JsonValueKind.Object) return Shorten(argsJson, 220);
+
+            string? Pick(params string[] keys)
+            {
+                foreach (var key in keys)
+                {
+                    var value = S(a, key);
+                    if (!string.IsNullOrWhiteSpace(value)) return value;
+                }
+                return null;
+            }
+
+            var text = tool switch
+            {
+                "shell_run" => "PS> " + (Pick("command", "script") ?? ""),
+                "fs_read" or "fs_write" or "fs_list" or "fs_delete" or "fs_move" or "fs_exists" => Pick("path", "source", "target") ?? "",
+                "http_request" => (Pick("method") ?? "GET") + " " + (Pick("url") ?? ""),
+                "ui_click" or "ui_find" or "ui_read" or "ui_type" or "ui_wait" or "window_activate" or "window_close"
+                    => Pick("name", "contains", "automation_id", "text", "title") ?? "",
+                "skill_read" => "скилл: " + (Pick("name") ?? ""),
+                "mcp_upsert" => "MCP: " + (Pick("name", "id") ?? ""),
+                "plan_update" => "обновление плана",
+                _ => ""
+            };
+            if (string.IsNullOrWhiteSpace(text)) text = Shorten(argsJson, 220);
+            return text.Trim();
+        }
+        catch
+        {
+            return Shorten(argsJson, 220);
+        }
+    }
+
+    private static string PrettyJson(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "—";
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            return JsonSerializer.Serialize(doc.RootElement, DisplayJson);
+        }
+        catch
+        {
+            return raw;
+        }
+    }
+
+    private void AddActionNote(string text, string color = "#8D97AA")
+    {
+        var note = new TextBlock
+        {
+            Text = text,
+            FontSize = 9,
+            Foreground = Brush.Parse(color),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(4, 0, 4, 6)
+        };
+        ActivityFeed.Children.Add(note);
+        ActivityEmpty.IsVisible = false;
+        if (!_replayingActions) ScrollActionsEnd();
+    }
+
+    private ActionCard AddActionCard(string callId, string tool, string argsJson, long argTokens)
+    {
+        var card = new ActionCard
+        {
+            CallId = callId,
+            Tool = string.IsNullOrWhiteSpace(tool) ? "tool" : tool,
+            Args = argsJson ?? "",
+            ArgTokens = argTokens,
+            InTokens = _lastUsage.Input,
+            OutTokens = _lastUsage.Output,
+            ContextTotal = _lastContextTotal,
+            Live = !_replayingActions,
+            StartedAt = DateTime.UtcNow
+        };
+
+        card.Header = new TextBlock
+        {
+            FontSize = 11,
+            FontWeight = FontWeight.SemiBold,
+            Foreground = Brush.Parse("#60A5FA"),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        card.Duration = new TextBlock
+        {
+            FontSize = 9,
+            Foreground = Brush.Parse("#667085"),
+            Margin = new Thickness(6, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var headerGrid = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            Cursor = new Cursor(StandardCursorType.Hand)
+        };
+        Grid.SetColumn(card.Duration, 1);
+        headerGrid.Children.Add(card.Header);
+        headerGrid.Children.Add(card.Duration);
+        headerGrid.PointerPressed += (_, _) => SetActionExpanded(card, !card.Expanded);
+        ToolTip.SetTip(headerGrid, "Нажмите, чтобы развернуть аргументы и результат");
+
+        card.Summary = new TextBlock
+        {
+            FontSize = 10,
+            Foreground = Brush.Parse("#9AA7B8"),
+            TextWrapping = TextWrapping.Wrap,
+            MaxHeight = 54,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(0, 3, 0, 0)
+        };
+        card.Meta = new TextBlock
+        {
+            FontSize = 9,
+            Foreground = Brush.Parse("#667085"),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 3, 0, 0)
+        };
+        card.Preview = new TextBlock
+        {
+            FontSize = 9,
+            Foreground = Brush.Parse("#7F8EA3"),
+            TextWrapping = TextWrapping.Wrap,
+            MaxHeight = 40,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(0, 3, 0, 0),
+            IsVisible = false
+        };
+        card.ArgsTitle = new TextBlock { Text = "АРГУМЕНТЫ", FontSize = 9, Foreground = Brush.Parse("#667085"), Margin = new Thickness(0, 4, 0, 2) };
+        card.ArgsText = new SelectableTextBlock
+        {
+            Text = "—",
+            FontFamily = new FontFamily("Consolas"),
+            FontSize = 10,
+            Foreground = Brush.Parse("#AEB8C8"),
+            TextWrapping = TextWrapping.Wrap
+        };
+        card.ResultTitle = new TextBlock { Text = "РЕЗУЛЬТАТ", FontSize = 9, Foreground = Brush.Parse("#667085"), Margin = new Thickness(0, 8, 0, 2), IsVisible = false };
+        card.ResultText = new SelectableTextBlock
+        {
+            Text = "",
+            FontFamily = new FontFamily("Consolas"),
+            FontSize = 10,
+            Foreground = Brush.Parse("#A7F3D0"),
+            TextWrapping = TextWrapping.Wrap
+        };
+        var bodyStack = new StackPanel { Spacing = 0 };
+        bodyStack.Children.Add(card.ArgsTitle);
+        bodyStack.Children.Add(card.ArgsText);
+        bodyStack.Children.Add(card.ResultTitle);
+        bodyStack.Children.Add(card.ResultText);
+        card.Body = new Border
+        {
+            IsVisible = false,
+            Margin = new Thickness(0, 6, 0, 0),
+            Child = new ScrollViewer
+            {
+                MaxHeight = 300,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Content = bodyStack
+            }
+        };
+
+        var stack = new StackPanel { Spacing = 0 };
+        stack.Children.Add(headerGrid);
+        stack.Children.Add(card.Summary);
+        stack.Children.Add(card.Meta);
+        stack.Children.Add(card.Preview);
+        stack.Children.Add(card.Body);
+
+        card.Root = new Border { Classes = { "action" }, Child = stack };
+        ActivityFeed.Children.Add(card.Root);
+        ActivityEmpty.IsVisible = false;
+        _actions.Add(card);
+        if (!string.IsNullOrEmpty(callId)) _actionCards[callId] = card;
+
+        card.Summary.Text = ActionSummary(card.Tool, card.Args);
+        card.Summary.IsVisible = !string.IsNullOrWhiteSpace(card.Summary.Text);
+        card.ArgsText.Text = Shorten(PrettyJson(card.Args), 6000);
+        RefreshActionVisuals(card);
+        SetActionExpanded(card, _actionsExpanded);
+        if (tool == "skill_read") NoteSkillFromArgs(card.Args);
+        if (!_replayingActions) ScrollActionsEnd();
+        return card;
+    }
+
+    private void AddActionFromEvent(JsonElement data)
+    {
+        var callId = S(data, "call_id");
+        var tool = S(data, "tool", "tool");
+        var argsJson = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("arguments", out var a)
+            ? a.GetRawText()
+            : "";
+        var argTokens = (long)Num(data, "arguments_tokens");
+        if (argTokens <= 0) argTokens = EstimateTokensLocal(argsJson);
+        AddActionCard(callId, tool, argsJson, argTokens);
+    }
+
+    private void FinishActionFromEvent(JsonElement data)
+    {
+        var callId = S(data, "call_id");
+        if (string.IsNullOrEmpty(callId)) return;
+        if (!_actionCards.TryGetValue(callId, out var card))
+            card = AddActionCard(callId, S(data, "tool", "tool"), "", 0);
+        card.Output = S(data, "output");
+        card.ResultTokens = (long)Num(data, "result_tokens");
+        if (card.ResultTokens <= 0) card.ResultTokens = EstimateTokensLocal(card.Output);
+        card.LatencyMs = (long)Num(data, "latency_ms");
+        card.IsError = data.ValueKind == JsonValueKind.Object
+                       && data.TryGetProperty("is_error", out var e)
+                       && e.ValueKind == JsonValueKind.True;
+        card.Finished = true;
+        card.ResultText.Text = Shorten(card.Output, 6000);
+        card.ResultTitle.IsVisible = !string.IsNullOrWhiteSpace(card.Output);
+        card.Preview.Text = ActionResultPreview(card.Output);
+        RefreshActionVisuals(card);
+        SetActionExpanded(card, card.Expanded);
+        if (!_replayingActions) ScrollActionsEnd();
+    }
+
+    private void ResultActionFromEvent(JsonElement data)
+    {
+        var callId = S(data, "call_id");
+        if (string.IsNullOrEmpty(callId)) return;
+        if (!_actionCards.TryGetValue(callId, out var card))
+            card = AddActionCard(callId, S(data, "tool", "tool"), "", 0);
+        var content = S(data, "content");
+        if (content.Length > card.Output.Length) card.Output = content;
+        card.IsError = data.ValueKind == JsonValueKind.Object
+                       && data.TryGetProperty("is_error", out var e)
+                       && e.ValueKind == JsonValueKind.True;
+        card.Finished = true;
+        card.ResultTokens = Math.Max(card.ResultTokens, EstimateTokensLocal(card.Output));
+        card.ResultText.Text = Shorten(card.Output, 6000);
+        card.ResultTitle.IsVisible = !string.IsNullOrWhiteSpace(card.Output);
+        card.Preview.Text = ActionResultPreview(card.Output);
+        RefreshActionVisuals(card);
+        SetActionExpanded(card, card.Expanded);
+        if (!_replayingActions) ScrollActionsEnd();
+    }
+
+    private static string ActionResultPreview(string? output)
+    {
+        if (string.IsNullOrWhiteSpace(output)) return "";
+        var lines = output
+            .Replace("\r", "")
+            .Split('\n')
+            .Select(l => l.Trim())
+            .Where(l => l.Length > 0 && !l.StartsWith("<untrusted_tool_result", StringComparison.Ordinal))
+            .ToArray();
+        return Shorten(string.Join(" · ", lines), 220);
+    }
+
+    private void RefreshActionVisuals(ActionCard card)
+    {
+        card.Root.Classes.Remove("running");
+        card.Root.Classes.Remove("ok");
+        card.Root.Classes.Remove("error");
+        if (!card.Finished) card.Root.Classes.Add("running");
+        else if (card.IsError) card.Root.Classes.Add("error");
+        else card.Root.Classes.Add("ok");
+
+        var glyph = !card.Finished ? "⏳" : card.IsError ? "✕" : "✓";
+        card.Header.Text = glyph + "  " + card.Tool;
+        card.Header.Foreground = !card.Finished
+            ? Brush.Parse("#60A5FA")
+            : card.IsError ? Brush.Parse("#F87171") : Brush.Parse("#34D399");
+        card.Duration.Text = card.Finished ? ActionDuration(card.LatencyMs) : "0.0 s";
+
+        var parts = new List<string>();
+        if (card.InTokens > 0 || card.OutTokens > 0)
+            parts.Add($"↑{card.InTokens:N0} ↓{card.OutTokens:N0}");
+        if (card.ContextTotal > 0) parts.Add($"ctx {card.ContextTotal:N0}");
+        if (card.ResultTokens > 0) parts.Add($"рез {card.ResultTokens:N0}");
+        if (card.ArgTokens > 0) parts.Add($"арг {card.ArgTokens:N0}");
+        card.Meta.Text = parts.Count > 0 ? string.Join("  ·  ", parts) : (card.Finished ? "без токенов" : "выполняется…");
+    }
+
+    private void SetActionExpanded(ActionCard card, bool expanded)
+    {
+        card.Expanded = expanded;
+        card.Body.IsVisible = expanded;
+        card.Preview.IsVisible = !expanded && !string.IsNullOrWhiteSpace(card.Preview.Text);
+    }
+
+    private void UpdateRunningDurations()
+    {
+        foreach (var card in _actions)
+        {
+            if (card.Finished || !card.Live) continue;
+            card.Duration.Text = $"{(DateTime.UtcNow - card.StartedAt).TotalSeconds:0.0} s";
+        }
+    }
+
+    private void ClearActivityFeed()
+    {
+        _actions.Clear();
+        _actionCards.Clear();
+        ActivityFeed.Children.Clear();
+        ActivityEmpty.IsVisible = true;
+        _usedSkills.Clear();
+        _lastUsage = (0, 0);
+        _lastContextTotal = 0;
+        RenderSkillChips();
+    }
+
+    private void ScrollActionsEnd()
+    {
+        if (ActivityFeed.Children.Count == 0) return;
+        // Scroll after the new card has been measured; a synchronous call runs
+        // before layout and leaves the fresh action just below the viewport.
+        Dispatcher.UIThread.Post(() => ActivityScroll.ScrollToEnd(), DispatcherPriority.Background);
+    }
+
+    private void OnToggleActionsClick(object? sender, RoutedEventArgs e)
+    {
+        _actionsExpanded = !_actionsExpanded;
+        foreach (var card in _actions) SetActionExpanded(card, _actionsExpanded);
+        SetStatus(_actionsExpanded ? "Лента действий развёрнута." : "Лента действий свёрнута.");
+    }
+
+    private void OnClearActionsClick(object? sender, RoutedEventArgs e)
+    {
+        ClearActivityFeed();
+        SetStatus("Лента действий очищена.");
+    }
+
+    private void NoteSkillFromArgs(string argsJson)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(argsJson);
+            var name = S(doc.RootElement, "name");
+            if (!string.IsNullOrWhiteSpace(name) && _usedSkills.Add(name.Trim()))
+                RenderSkillChips();
+        }
+        catch { }
+    }
+
+    private void RenderSkillChips()
+    {
+        SkillChips.Children.Clear();
+        var names = new List<string>(_availableSkills);
+        foreach (var used in _usedSkills)
+            if (!names.Contains(used, StringComparer.OrdinalIgnoreCase)) names.Add(used);
+
+        foreach (var name in names)
+        {
+            var used = _usedSkills.Contains(name);
+            var chip = new Border { Classes = { "chip" } };
+            if (used) chip.Classes.Add("used");
+            chip.Child = new TextBlock
+            {
+                Text = name,
+                FontSize = 10,
+                Foreground = used ? Brush.Parse("#6EE7B7") : Brush.Parse("#8D97AA")
+            };
+            SkillChips.Children.Add(chip);
+        }
+        if (names.Count == 0)
+            SkillChips.Children.Add(new TextBlock { Text = "нет данных", FontSize = 10, Classes = { "muted" } });
+        SkillSummaryText.Text = _availableSkills.Count > 0
+            ? $"{_usedSkills.Count} из {_availableSkills.Count}"
+            : $"{_usedSkills.Count}";
+    }
+
+    private async Task LoadSkillsAsync()
+    {
+        if (_api == null) return;
+        try
+        {
+            var doc = await _api.GetAsync("/api/skills");
+            _availableSkills.Clear();
+            if (doc.TryGetProperty("skills", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                foreach (var s in arr.EnumerateArray())
+                {
+                    var name = S(s, "name");
+                    if (!string.IsNullOrWhiteSpace(name)) _availableSkills.Add(name);
+                }
+        }
+        catch (Exception ex) { DebugLog.Write("ERROR", "Load skills failed", ex); }
+        RenderSkillChips();
+    }
+
+    private async Task LoadMcpSummaryAsync()
+    {
+        if (_api == null) return;
+        try
+        {
+            var doc = await _api.GetAsync("/api/mcp");
+            var connected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (doc.TryGetProperty("connected", out var c) && c.ValueKind == JsonValueKind.Array)
+                foreach (var item in c.EnumerateArray())
+                    if (item.ValueKind == JsonValueKind.String) connected.Add(item.GetString() ?? "");
+            var servers = new List<(string Name, string Id, string Transport)>();
+            if (doc.TryGetProperty("servers", out var sarr) && sarr.ValueKind == JsonValueKind.Array)
+                foreach (var s in sarr.EnumerateArray())
+                    servers.Add((S(s, "name", S(s, "id")), S(s, "id"), S(s, "transport")));
+
+            McpSummaryText.Text = servers.Count == 0 ? "нет серверов" : $"{connected.Count} из {servers.Count}";
+            McpSummaryList.Children.Clear();
+            if (servers.Count == 0)
+            {
+                McpSummaryList.Children.Add(new TextBlock { Text = "Не подключено", FontSize = 10, Classes = { "muted" } });
+                return;
+            }
+            foreach (var server in servers.Take(8))
+            {
+                var on = connected.Contains(server.Id);
+                var row = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
+                row.Children.Add(new TextBlock
+                {
+                    Text = on ? "●" : "○",
+                    FontSize = 10,
+                    Foreground = on ? Brush.Parse("#34D399") : Brush.Parse("#667085"),
+                    Margin = new Thickness(0, 0, 6, 0)
+                });
+                var name = new TextBlock
+                {
+                    Text = Shorten(string.IsNullOrWhiteSpace(server.Name) ? server.Id : server.Name, 26),
+                    FontSize = 10,
+                    Foreground = on ? Brush.Parse("#D6DEEA") : Brush.Parse("#8D97AA"),
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                };
+                Grid.SetColumn(name, 1);
+                row.Children.Add(name);
+                var transport = new TextBlock
+                {
+                    Text = server.Transport,
+                    FontSize = 9,
+                    Foreground = Brush.Parse("#667085"),
+                    Margin = new Thickness(6, 0, 0, 0)
+                };
+                Grid.SetColumn(transport, 2);
+                row.Children.Add(transport);
+                McpSummaryList.Children.Add(row);
+            }
+            if (servers.Count > 8)
+                McpSummaryList.Children.Add(new TextBlock { Text = $"+{servers.Count - 8} ещё", FontSize = 9, Classes = { "muted" } });
+        }
+        catch (Exception ex) { DebugLog.Write("ERROR", "Load MCP summary failed", ex); }
+    }
+
+    private async Task LoadSessionActivityAsync(string id)
+    {
+        if (_api == null) return;
+        ClearActivityFeed();
+        try
+        {
+            var doc = await _api.GetAsync($"/api/sessions/{id}/events?limit=4000");
+            if (!doc.TryGetProperty("events", out var events) || events.ValueKind != JsonValueKind.Array)
+            {
+                ActivityEmpty.IsVisible = true;
+                return;
+            }
+            _replayingActions = true;
+            foreach (var ev in events.EnumerateArray())
+            {
+                var kind = S(ev, "kind");
+                var data = ev.ValueKind == JsonValueKind.Object && ev.TryGetProperty("data", out var d) ? d : default;
+                var created = S(ev, "created_at");
+                var at = TimeLabel(created);
+                switch (kind)
+                {
+                    case "context.usage":
+                        if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("report", out var rep))
+                        {
+                            _lastContextTotal = (long)Num(rep, "total_tokens");
+                            UpdateContext(rep);
+                        }
+                        break;
+                    case "task.usage":
+                        _lastUsage = ((long)Num(data, "input_tokens"), (long)Num(data, "output_tokens"));
+                        UpdateUsage(data);
+                        break;
+                    case "tool.started":
+                        AddActionFromEvent(data);
+                        break;
+                    case "tool.finished":
+                        FinishActionFromEvent(data);
+                        break;
+                    case "tool.result":
+                        ResultActionFromEvent(data);
+                        break;
+                    case "task.plan":
+                        if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("plan", out var plan)) RenderPlan(plan);
+                        break;
+                    case "task.created":
+                        TaskGoalText.Text = Shorten(S(data, "goal", "Задача"), 240);
+                        AddActionNote($"{at}  ▶ задача запущена", "#7C8AA0");
+                        break;
+                    case "task.completed":
+                        AddActionNote($"{at}  ✓ задача завершена", "#34D399");
+                        SetTaskStatus("COMPLETED");
+                        break;
+                    case "task.failed":
+                        AddActionNote($"{at}  ✕ ошибка: {Shorten(S(data, "error"), 160)}", "#F87171");
+                        SetTaskStatus("FAILED");
+                        break;
+                    case "task.blocked":
+                        AddActionNote($"{at}  ⛔ {Shorten(S(data, "reason"), 160)}", "#F59E0B");
+                        SetTaskStatus("BLOCKED");
+                        break;
+                    case "task.cancelled":
+                        AddActionNote($"{at}  ■ задача остановлена", "#F59E0B");
+                        SetTaskStatus("CANCELLED");
+                        break;
+                    case "approval.requested":
+                        AddActionNote($"{at}  ⏸ подтверждение: {S(data, "tool")}", "#F59E0B");
+                        break;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("ERROR", "Load session activity failed", ex);
+        }
+        finally
+        {
+            _replayingActions = false;
+            ActivityEmpty.IsVisible = ActivityFeed.Children.Count == 0;
+            ScrollActionsEnd();
+        }
+    }
+
+    private static string TimeLabel(string iso)
+    {
+        if (string.IsNullOrWhiteSpace(iso)) return "";
+        return DateTimeOffset.TryParse(iso, out var dt) ? dt.ToLocalTime().ToString("HH:mm:ss") : "";
     }
 
     private void FinishStreaming()
     {
+        FlushAssistantDelta();
+        _deltaTimer?.Stop();
         _streaming = false;
         SendButton.IsEnabled = true;
         StopButton.IsEnabled = false;
@@ -827,6 +1439,7 @@ public partial class MainWindow : Window
     private void RenderPlan(JsonElement plan)
     {
         PlanList.Children.Clear();
+        PlanBlock.IsVisible = plan.ValueKind == JsonValueKind.Array && plan.GetArrayLength() > 0;
         if (plan.ValueKind != JsonValueKind.Array) return;
         foreach (var step in plan.EnumerateArray())
         {
@@ -962,7 +1575,7 @@ public partial class MainWindow : Window
     {
         e.Handled = true;
         _sidebarCollapsed = !_sidebarCollapsed;
-        BodyGrid.ColumnDefinitions[0].Width = new GridLength(_sidebarCollapsed ? 0 : 252);
+        BodyGrid.ColumnDefinitions[0].Width = new GridLength(_sidebarCollapsed ? 0 : 340);
         SidebarPanel.IsVisible = !_sidebarCollapsed;
         LogoToggle.Opacity = _sidebarCollapsed ? 0.65 : 1;
         SetStatus(_sidebarCollapsed
@@ -1276,6 +1889,7 @@ public partial class MainWindow : Window
             }
         }
         McpHint.Text = $"серверов: {_mcpServers.Count}";
+        await LoadMcpSummaryAsync();
     }
 
     private async void OnMcpAddClick(object? sender, RoutedEventArgs e)
@@ -1878,6 +2492,8 @@ public partial class MainWindow : Window
         {
             await LoadSessionsAsync();
             await LoadTasksAsync();
+            await LoadSkillsAsync();
+            await LoadMcpSummaryAsync();
             await RefreshStateAsync();
             await LoadLogAsync();
             SetStatus("Обновлено.");
@@ -1898,12 +2514,12 @@ public partial class MainWindow : Window
         NavChat.Content = en ? "◈  Chat" : "◈  Чат";
         NavTasks.Content = en ? "▤  Tasks" : "▤  Задачи";
         NavMemory.Content = en ? "◉  Memory" : "◉  Память";
-        NavMcp.Content = en ? "⬡  MCP servers" : "⬡  MCP-серверы";
+        NavMcp.Content = en ? "⬡  MCP" : "⬡  MCP";
         NavTools.Content = en ? "⌘  Tools" : "⌘  Инструменты";
         NavAgents.Content = en ? "◫  Agents" : "◫  Агенты";
-        NavProviders.Content = en ? "◎  LLM providers" : "◎  LLM-провайдеры";
+        NavProviders.Content = en ? "◎  LLM" : "◎  LLM";
         NavVoice.Content = en ? "◍  Voice" : "◍  Голос";
-        NavMonitor.Content = en ? "▥  Monitor" : "▥  Мониторинг";
+        NavMonitor.Content = en ? "▥  Monitor" : "▥  Монитор";
         NavLog.Content = en ? "≣  Log" : "≣  Журнал";
         NavSettings.Content = en ? "⚙  Settings" : "⚙  Настройки";
         NewChatTopButton.Content = en ? "+ New chat" : "+ Новый чат";
@@ -1915,8 +2531,7 @@ public partial class MainWindow : Window
     }
 
     private void SetStatus(string text) => StatusText.Text = text;
-    private void ScrollToEnd() => MessagesScroll.ScrollToEnd();
-    private void ScrollTaskPanel() { }
+    private void ScrollToEnd() => Dispatcher.UIThread.Post(() => MessagesScroll.ScrollToEnd(), DispatcherPriority.Background);
 
     private static string StatusLabel(string status) => status switch
     {

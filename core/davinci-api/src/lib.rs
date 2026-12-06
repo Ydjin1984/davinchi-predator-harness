@@ -96,6 +96,8 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/{id}", get(get_session).delete(delete_session))
         .route("/api/sessions/{id}/messages", get(session_messages))
+        .route("/api/sessions/{id}/events", get(session_events))
+        .route("/api/skills", get(list_skills))
         .route("/api/chat", post(chat))
         .route("/api/structured", post(structured))
         .route("/api/tasks", get(list_tasks))
@@ -438,6 +440,16 @@ async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -
 
 async fn session_messages(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     Ok(Json(json!(state.runtime.store.list_messages(&id, 500)?)))
+}
+
+/// Persisted runtime events of a session, used to rebuild the GUI action feed.
+async fn session_events(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<EventsQuery>) -> Result<Json<Value>, ApiError> {
+    let events = events_json(&state.runtime.store.list_session_events(&id, q.limit.unwrap_or(4000))?);
+    Ok(Json(json!({"events": events})))
+}
+
+async fn list_skills() -> Json<Value> {
+    Json(json!({"skills": davinci_core::skills::list()}))
 }
 
 #[derive(Deserialize)]

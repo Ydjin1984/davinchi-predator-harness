@@ -1,7 +1,7 @@
 ; Inno Setup 6 script. Build dist first: scripts\build.ps1
 ; Compile: iscc installer\DaVinchiDictator.iss
 #define AppName "DaVinchi Predator Harness"
-#define AppVersion "0.2.1"
+#define AppVersion "0.3.0"
 #define AppPublisher "DaVinchi Predator Harness contributors"
 #define AppExe "DaVinchi.Desktop.exe"
 

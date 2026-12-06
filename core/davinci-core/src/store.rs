@@ -370,6 +370,30 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    /// All persisted runtime events of one session, oldest first. Used by the
+    /// GUI to rebuild the action feed when a saved conversation is opened.
+    pub fn list_session_events(&self, session_id: &str, limit: usize) -> Result<Vec<(i64, TaskEvent)>> {
+        let c = self.conn.lock();
+        let mut stmt = c.prepare(
+            "SELECT seq,id,task_id,session_id,kind,data,created_at FROM task_events
+             WHERE session_id=?1 ORDER BY seq ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![session_id, limit as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                TaskEvent {
+                    id: r.get(1)?,
+                    task_id: r.get(2)?,
+                    session_id: r.get(3)?,
+                    kind: r.get(4)?,
+                    data: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(Value::Null),
+                    created_at: dt(&r.get::<_, String>(6)?),
+                },
+            ))
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     // ---------------- memory ----------------
 
     pub fn upsert_memory(&self, m: &MemoryRecord) -> Result<()> {
@@ -913,6 +937,32 @@ mod tests {
         t.status = TaskStatus::Completed;
         s.save_task(&t).unwrap();
         assert_eq!(s.get_task(&t.id).unwrap().unwrap().status, TaskStatus::Completed);
+    }
+
+    #[test]
+    fn session_events_are_listed_per_session() {
+        let s = Store::open_in_memory().unwrap();
+        let first = Session::new("first", "orchestrator");
+        let second = Session::new("second", "orchestrator");
+        s.create_session(&first).unwrap();
+        s.create_session(&second).unwrap();
+        let mut event = TaskEvent {
+            id: new_id(),
+            task_id: Some("task-1".into()),
+            session_id: Some(first.id.clone()),
+            kind: "tool.started".into(),
+            data: serde_json::json!({"tool": "shell_run", "call_id": "c1"}),
+            created_at: now(),
+        };
+        s.add_event(&event).unwrap();
+        event.id = new_id();
+        event.session_id = Some(second.id.clone());
+        s.add_event(&event).unwrap();
+
+        let events = s.list_session_events(&first.id, 100).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].1.kind, "tool.started");
+        assert_eq!(events[0].1.data["call_id"], "c1");
     }
 
     #[test]
