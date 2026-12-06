@@ -46,6 +46,11 @@ impl Default for ApiConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PermissionsConfig {
     pub default_tool_mode: crate::model::ToolPermission,
+    /// When true, every permission decision that would normally require user
+    /// confirmation is allowed without prompting. Hard denials (path escape,
+    /// disabled tools, denied commands, network allowlist) still apply.
+    #[serde(default)]
+    pub auto_approve_tools: bool,
     pub allowed_roots: Vec<String>,
     pub allowed_hosts: Vec<String>,
     pub allow_shell: bool,
@@ -61,6 +66,7 @@ impl Default for PermissionsConfig {
     fn default() -> Self {
         Self {
             default_tool_mode: crate::model::ToolPermission::WorkspaceWrite,
+            auto_approve_tools: false,
             allowed_roots: Vec::new(),
             allowed_hosts: Vec::new(),
             allow_shell: true,

@@ -147,7 +147,7 @@ public sealed class BackendManager
             candidates.Add(Path.Combine(dir.FullName, "target", "debug", "davinci.exe"));
             dir = dir.Parent;
         }
-        candidates.Add(@"E:DictatorDaVinchi-Dictator	argeteleasedavinci.exe");
+        candidates.Add(@"E:\Dictator\DaVinchi-Dictator\target\release\davinci.exe");
         return candidates.FirstOrDefault(File.Exists);
     }
 

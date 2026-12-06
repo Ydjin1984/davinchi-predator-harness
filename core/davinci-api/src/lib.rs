@@ -112,6 +112,7 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
         .route("/api/providers/{id}/test", post(test_provider))
         .route("/api/providers/{id}/models", get(provider_models))
         .route("/api/tools", get(list_tools))
+        .route("/api/permissions/auto-approve", post(set_auto_approve))
         .route("/api/memory", get(list_memory).post(save_memory))
         .route("/api/memory/search", post(search_memory))
         .route("/api/memory/merge", post(merge_memory))
@@ -260,6 +261,52 @@ async fn put_voice_config(State(state): State<AppState>, Json(body): Json<VoiceC
         if let Some(v) = body.tts_enabled { c.voice.tts_enabled = v; }
     })?;
     Ok(Json(json!({"ok": true, "note":"voice settings apply after runtime restart"})))
+}
+
+#[derive(Deserialize)]
+struct AutoApproveBody {
+    enabled: bool,
+}
+
+/// Enable/disable global auto-approval. This is an explicit user decision:
+/// turning it on resolves any approvals that are already pending so a task
+/// cannot remain stuck behind a dialog that will never be shown again.
+async fn set_auto_approve(
+    State(state): State<AppState>,
+    Json(body): Json<AutoApproveBody>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .runtime
+        .config
+        .update(|c| c.permissions.auto_approve_tools = body.enabled)?;
+    state.runtime.reload().await?;
+    state.runtime.store.audit(
+        "user",
+        "permissions.auto_approve",
+        json!({"enabled": body.enabled}),
+        "ok",
+    )?;
+
+    let mut resolved_pending = 0usize;
+    if body.enabled {
+        let pending = state.runtime.store.pending_approvals()?;
+        for approval in pending {
+            if state
+                .runtime
+                .resolve_approval(&approval.id, true, true)
+                .await
+                .is_ok()
+            {
+                resolved_pending += 1;
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "enabled": body.enabled,
+        "resolved_pending": resolved_pending,
+    })))
 }
 
 async fn system_view() -> Json<Value> {

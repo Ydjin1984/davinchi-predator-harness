@@ -29,7 +29,7 @@ flowchart LR
 | Память | SQLite FTS5 + embeddings, candidate/validated/trusted |
 | MCP | STDIO, Streamable HTTP, SSE, tools/resources/prompts |
 | Инструменты | файлы, shell, HTTP, clipboard, screenshot, окна, UIA, уведомления |
-| Безопасность | allowlist путей, approvals, DPAPI, loopback-only API, audit |
+| Безопасность | allowlist путей, approvals, DPAPI, loopback-only API, audit, опциональное авто-подтверждение |
 | Голос | WASAPI capture, VAD, whisper.cpp, RU/EN, PTT Ctrl+Alt+Space |
 | GUI | 11 разделов, Markdown, таблицы, код, метрики, tray |
 | API | Axum + SSE, токен, CLI |
@@ -58,12 +58,13 @@ GUI сам поднимет runtime. Конфигурация: `%LOCALAPPDATA%\d
 cargo test -p davinci-core
 ```
 
-16 unit + 7 integration тестов. Реальный чат с Kibborg, русский Whisper и GUI проверены вручную. См. [docs/TEST_REPORT.md](docs/TEST_REPORT.md) и [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+17 unit + 7 integration тестов. Реальный чат с Kibborg, русский Whisper и GUI проверены вручную. См. [docs/TEST_REPORT.md](docs/TEST_REPORT.md) и [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Статус
 
 - [x] Core runtime, streaming, tools, memory, MCP, approvals
 - [x] GUI, tray, PTT, мониторинг
+- [x] Глобальное авто-подтверждение (нон-стоп) с жёсткими deny-правилами
 - [x] Локальный Kibborg, русский STT
 - [ ] Release installer + подпись
 - [ ] Полная RU/EN-локализация всех строк
@@ -80,6 +81,7 @@ cargo test -p davinci-core
 | [PORTING_MAP](docs/PORTING_MAP.md) | соответствие функций |
 | [BUILD](docs/BUILD.md) | сборка и запуск |
 | [TEST_REPORT](docs/TEST_REPORT.md) | фактические тесты |
+| [CODE_REVIEW](docs/CODE_REVIEW.md) | полное вертикальное и горизонтальное ревью, реестр находок |
 | [BENCHMARKS](docs/BENCHMARKS.md) | замеры |
 | [CHANGELOG](CHANGELOG.md) | этапы |
 

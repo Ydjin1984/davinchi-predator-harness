@@ -48,8 +48,9 @@ flowchart LR
 | 14 | GUI отражает runtime | ✅ | UI Automation: статус, план, TTFT, токены |
 | 15 | Рабочий Windows EXE | ✅ | `dist/DaVinchi-Dictator/DaVinchi.Desktop.exe` + `davinci.exe`, release проверен |
 | 16 | Нет закрытых Telegram-зависимостей | ✅ | в зависимостях нет Telegram |
-| 17 | Автотесты | ✅ | 16 unit + 7 integration (на момент отчёта) |
-| 18 | Документация сборки/эксплуатации | ✅ | `BUILD.md`, `TEST_REPORT.md`, `BENCHMARKS.md` |
+| 17 | Автотесты | ✅ | 17 unit + 7 integration |
+| 18 | Документация сборки/эксплуатации | ✅ | `BUILD.md`, `TEST_REPORT.md`, `BENCHMARKS.md`, `CODE_REVIEW.md` |
+| 19 | Авто-подтверждение (нон-стоп) | ✅ | чекбокс + `POST /api/permissions/auto-approve`; hard deny сохраняются |
 
 ## 3. Что реально работает
 
@@ -60,7 +61,7 @@ flowchart LR
 - Approvals: запрос в правой панели, approve/deny, продолжение задачи.
 - Память: поиск, добавление, удаление, trust, merge.
 - MCP: add/connect/restart/disconnect/delete, tools list.
-- Провайдеры: base URL/model/context, DPAPI-ключ, test models.
+- Провайдеры: base URL/model/context, DPAPI-ключ, test models; сохранение из GUI требует исправления (REV-06 в CODE_REVIEW).
 - Голос: запись, VAD, whisper.cpp, вставка текста; PTT Ctrl+Alt+Space.
 - Tray: закрытие окна скрывает в трей, backend продолжает работу; выход из трея останавливает.
 - Мониторинг: RAM, GPU, usage, counts.
@@ -74,7 +75,7 @@ flowchart LR
 | Markdown | заголовки, таблицы, код, базовая подсветка; не CommonMark | при необходимости подключить полноценный renderer |
 | Локализация | русский по умолчанию; EN переключает навигацию/основные кнопки | вынести все строки в ресурсы |
 | Windows UIA | через PowerShell, не прямой COM | при необходимости прямой IUIAutomation |
-| Installer | portable publish; нет MSI/подписи | Inno Setup/WiX + signtool |
+| Installer | Inno Setup собран; нет MSI/подписи | signtool + при необходимости MSI |
 | Scheduler | нет автотеста тика | тест с коротким интервалом |
 | TTS | SAPI, зависит от голоса | опционально Piper/ElevenLabs |
 

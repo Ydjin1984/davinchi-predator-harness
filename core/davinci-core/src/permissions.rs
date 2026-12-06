@@ -99,8 +99,12 @@ impl PermissionManager {
             }
             if cfg.require_approval_for_shell {
                 return Ok(PermissionCheck {
-                    decision: Decision::Ask,
-                    reason: "выполнение команды требует подтверждения".into(),
+                    decision: if cfg.auto_approve_tools { Decision::Allow } else { Decision::Ask },
+                    reason: if cfg.auto_approve_tools {
+                        "авто-подтверждение включено: команда разрешена без запроса".into()
+                    } else {
+                        "выполнение команды требует подтверждения".into()
+                    },
                     normalized_input: args.clone(),
                 });
             }
@@ -122,14 +126,18 @@ impl PermissionManager {
                 }
             } else {
                 return Ok(PermissionCheck {
-                    decision: Decision::Ask,
-                    reason: format!("сетевой запрос к {url} требует подтверждения"),
+                    decision: if cfg.auto_approve_tools { Decision::Allow } else { Decision::Ask },
+                    reason: if cfg.auto_approve_tools {
+                        "авто-подтверждение включено: сетевой запрос разрешён без запроса".into()
+                    } else {
+                        format!("сетевой запрос к {url} требует подтверждения")
+                    },
                     normalized_input: args.clone(),
                 });
             }
         }
 
-        let decision = match declared {
+        let mut decision = match declared {
             ToolPermission::ReadOnly => Decision::Allow,
             ToolPermission::WorkspaceWrite => {
                 if cfg.require_approval_for_writes {
@@ -141,12 +149,21 @@ impl PermissionManager {
             ToolPermission::ApprovalRequired => Decision::Ask,
             ToolPermission::Denied => Decision::Deny,
         };
+        let mut auto_allowed = false;
+        if decision == Decision::Ask && cfg.auto_approve_tools {
+            decision = Decision::Allow;
+            auto_allowed = true;
+        }
 
         // System-level tools are never silently approved.
         if matches!(tool, "screenshot" | "app_open" | "system_notify" | "clipboard_write") && cfg.require_approval_for_system {
             return Ok(PermissionCheck {
-                decision: Decision::Ask,
-                reason: format!("системное действие {tool} требует подтверждения"),
+                decision: if cfg.auto_approve_tools { Decision::Allow } else { Decision::Ask },
+                reason: if cfg.auto_approve_tools {
+                    "авто-подтверждение включено: системное действие разрешено без запроса".into()
+                } else {
+                    format!("системное действие {tool} требует подтверждения")
+                },
                 normalized_input: args.clone(),
             });
         }
@@ -156,7 +173,11 @@ impl PermissionManager {
             return Ok(PermissionCheck { decision: Decision::Allow, reason: "ранее разрешено пользователем".into(), normalized_input: args.clone() });
         }
 
-        Ok(PermissionCheck { decision, reason: String::new(), normalized_input: args.clone() })
+        Ok(PermissionCheck {
+            decision,
+            reason: if auto_allowed { "авто-подтверждение включено".into() } else { String::new() },
+            normalized_input: args.clone(),
+        })
     }
 }
 
@@ -246,5 +267,37 @@ mod tests {
         let m = manager();
         let c = m.check("http_fetch", ToolPermission::ApprovalRequired, &json!({"url":"https://example.com"})).await.unwrap();
         assert!(matches!(c.decision, Decision::Ask | Decision::Deny));
+    }
+
+    #[tokio::test]
+    async fn auto_approve_skips_ask_but_keeps_hard_denials() {
+        let m = PermissionManager::new(PermissionsConfig {
+            allowed_roots: vec!["C:\\work".into()],
+            auto_approve_tools: true,
+            ..Default::default()
+        });
+        let write = m
+            .check("fs_write", ToolPermission::WorkspaceWrite, &json!({"path":"C:\\work\\a.txt"}))
+            .await
+            .unwrap();
+        assert_eq!(write.decision, Decision::Allow);
+
+        let escape = m
+            .check("fs_write", ToolPermission::WorkspaceWrite, &json!({"path":"C:\\Windows\\win.ini"}))
+            .await
+            .unwrap();
+        assert_eq!(escape.decision, Decision::Deny);
+
+        let shell = m
+            .check("shell_run", ToolPermission::ApprovalRequired, &json!({"command":"format c:"}))
+            .await
+            .unwrap();
+        assert_eq!(shell.decision, Decision::Deny);
+
+        let net = m
+            .check("http_fetch", ToolPermission::ApprovalRequired, &json!({"url":"https://example.com"}))
+            .await
+            .unwrap();
+        assert_eq!(net.decision, Decision::Allow);
     }
 }

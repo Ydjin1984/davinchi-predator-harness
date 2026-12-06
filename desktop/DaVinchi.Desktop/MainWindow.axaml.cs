@@ -12,6 +12,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
@@ -40,10 +41,20 @@ public partial class MainWindow : Window
     private DispatcherTimer? _hotkeyTimer;
     private bool _pttActive;
     private bool _exiting;
+    private CancellationTokenSource? _sectionCts;
+    private int _sectionLoadVersion;
+    private bool _suppressAutoApproveToggle;
+
+    private static readonly JsonSerializerOptions DisplayJson = new()
+    {
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
 
     public MainWindow()
     {
         InitializeComponent();
+        AutoApproveCheck.IsCheckedChanged += OnAutoApproveChanged;
         Loaded += OnLoaded;
         Closing += OnClosing;
         AgentCombo.SelectionChanged += (_, _) => UpdateModelBadge();
@@ -171,6 +182,7 @@ public partial class MainWindow : Window
             await LoadSessionsAsync();
             await LoadTasksAsync();
             await RefreshStateAsync();
+            await LoadConfigAsync(_cts.Token);
             await LoadLogAsync();
             _ = StreamEventsAsync();
             SetStatus("Готово. Опишите задачу агенту.");
@@ -274,10 +286,11 @@ public partial class MainWindow : Window
 
     // ---------------- sessions and chat ----------------
 
-    private async Task LoadSessionsAsync()
+    private async Task LoadSessionsAsync(CancellationToken ct = default)
     {
         if (_api == null) return;
-        var arr = await _api.GetAsync("/api/sessions");
+        var arr = await _api.GetAsync("/api/sessions", ct);
+        ct.ThrowIfCancellationRequested();
         SessionsList.Items.Clear();
         if (arr.ValueKind != JsonValueKind.Array) return;
         foreach (var s in arr.EnumerateArray())
@@ -291,7 +304,7 @@ public partial class MainWindow : Window
                     Children =
                     {
                         new TextBlock { Text = S(s, "title", "Без названия"), FontSize = 12, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis },
-                        new TextBlock { Text = S(s, "updated_at", "").Replace("T", " ").Take(16).ToString(), FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
+                        new TextBlock { Text = Shorten(S(s, "updated_at", "").Replace("T", " "), 19), FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
                     }
                 }
             };
@@ -645,6 +658,7 @@ public partial class MainWindow : Window
 
     private void ShowChat()
     {
+        _sectionCts?.Cancel();
         ChatPanel.IsVisible = true;
         SectionPanel.IsVisible = false;
         SetNavActive(NavChat);
@@ -659,6 +673,7 @@ public partial class MainWindow : Window
             "tasks" => 0, "memory" => 1, "mcp" => 2, "tools" => 3, "agents" => 4,
             "providers" => 5, "voice" => 6, "monitor" => 7, "log" => 8, "settings" => 9, _ => 0
         };
+        var changed = SectionTabs.SelectedIndex != index;
         SectionTabs.SelectedIndex = index;
         SetNavActive(key switch
         {
@@ -666,7 +681,9 @@ public partial class MainWindow : Window
             "agents" => NavAgents, "providers" => NavProviders, "voice" => NavVoice,
             "monitor" => NavMonitor, "log" => NavLog, "settings" => NavSettings, _ => NavChat
         });
-        _ = OnSectionShownAsync(index);
+        // SelectionChanged loads the section. Load explicitly only when the
+        // index did not change (clicking the already selected tab).
+        if (!changed) _ = OnSectionShownAsync(index);
     }
 
     private void SetNavActive(Button active)
@@ -686,6 +703,10 @@ public partial class MainWindow : Window
     private async void OnSectionTabChanged(object? sender, SelectionChangedEventArgs e)
     {
         if (SectionPanel is null || SectionTabs is null || SectionTitle is null) return;
+        // SelectionChanged is a routed event. Without this guard, selecting an
+        // item inside TaskList/MemoryList/etc. bubbles up to SectionTabs and
+        // re-enters this handler recursively (observed as a 4 GB hang).
+        if (!ReferenceEquals(e.Source, SectionTabs)) return;
         if (!SectionPanel.IsVisible) return;
         await OnSectionShownAsync(SectionTabs.SelectedIndex);
     }
@@ -712,23 +733,33 @@ public partial class MainWindow : Window
             9 => "Workspace, язык и подключение",
             _ => ""
         };
+        _sectionCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _sectionCts = cts;
+        var version = ++_sectionLoadVersion;
         try
         {
             switch (index)
             {
-                case 0: await LoadTasksAsync(); break;
-                case 1: await LoadMemoryAsync(); break;
-                case 2: await LoadMcpAsync(); break;
-                case 3: await LoadToolsAsync(); break;
-                case 4: await LoadAgentsAsync(); break;
-                case 5: await LoadProvidersAsync(); break;
-                case 6: await LoadVoiceStatusAsync(); break;
-                case 7: await RefreshStateAsync(); break;
-                case 8: await LoadLogAsync(); break;
-                case 9: await LoadConfigAsync(); break;
+                case 0: await LoadTasksAsync(cts.Token); break;
+                case 1: await LoadMemoryAsync(cts.Token); break;
+                case 2: await LoadMcpAsync(cts.Token); break;
+                case 3: await LoadToolsAsync(cts.Token); break;
+                case 4: await LoadAgentsAsync(cts.Token); break;
+                case 5: await LoadProvidersAsync(cts.Token); break;
+                case 6: await LoadVoiceStatusAsync(cts.Token); break;
+                case 7: await RefreshStateAsync(cts.Token); break;
+                case 8: await LoadLogAsync(cts.Token); break;
+                case 9: await LoadConfigAsync(cts.Token); break;
             }
         }
-        catch (Exception ex) { SetStatus(ex.Message); }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { if (!cts.IsCancellationRequested) SetStatus(ex.Message); }
+        finally
+        {
+            if (version == _sectionLoadVersion) _sectionCts = null;
+            cts.Dispose();
+        }
     }
 
     private void OnOpenTaskClick(object? sender, RoutedEventArgs e)
@@ -738,10 +769,11 @@ public partial class MainWindow : Window
 
     // ---------------- tasks ----------------
 
-    private async Task LoadTasksAsync()
+    private async Task LoadTasksAsync(CancellationToken ct = default)
     {
         if (_api == null) return;
-        var arr = await _api.GetAsync("/api/tasks");
+        var arr = await _api.GetAsync("/api/tasks", ct);
+        ct.ThrowIfCancellationRequested();
         _tasks.Clear();
         TaskList.Items.Clear();
         if (arr.ValueKind != JsonValueKind.Array) return;
@@ -775,7 +807,7 @@ public partial class MainWindow : Window
             var detail = await _api.GetAsync($"/api/tasks/{id}");
             if (detail.TryGetProperty("task", out var task))
             {
-                TaskDetailText.Text = JsonSerializer.Serialize(task, new JsonSerializerOptions { WriteIndented = true });
+                TaskDetailText.Text = JsonSerializer.Serialize(task, DisplayJson);
                 UpdateTaskHeader(task);
             }
         }
@@ -802,14 +834,17 @@ public partial class MainWindow : Window
 
     // ---------------- memory ----------------
 
-    private async Task LoadMemoryAsync()
+    private async Task LoadMemoryAsync(CancellationToken ct = default)
     {
         if (_api == null) return;
-        var arr = await _api.GetAsync("/api/memory");
+        var arr = await _api.GetAsync("/api/memory", ct);
+        ct.ThrowIfCancellationRequested();
         _memories.Clear();
         MemoryList.Items.Clear();
         if (arr.ValueKind != JsonValueKind.Array) return;
-        foreach (var m in arr.EnumerateArray())
+        var records = arr.EnumerateArray().ToList();
+        var shown = records.Take(200).ToList();
+        foreach (var m in shown)
         {
             _memories.Add(m.Clone());
             MemoryList.Items.Add(new ListBoxItem
@@ -820,12 +855,15 @@ public partial class MainWindow : Window
                     Spacing = 3,
                     Children =
                     {
-                        new TextBlock { Text = $"[{S(m, "kind")} · {S(m, "trust")}] {S(m, "text")}", FontSize = 12, TextWrapping = TextWrapping.Wrap },
+                        new TextBlock { Text = $"[{S(m, "kind")} · {S(m, "trust")}] {Shorten(S(m, "text"), 400)}", FontSize = 12, TextWrapping = TextWrapping.Wrap },
                         new TextBlock { Text = "source: " + S(m, "source") + " · " + S(m, "updated_at"), FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
                     }
                 }
             });
         }
+        MemoryHint.Text = records.Count > shown.Count
+            ? $"показано {shown.Count} из {records.Count} записей"
+            : $"{records.Count} записей";
     }
 
     private async void OnMemoryRefreshClick(object? sender, RoutedEventArgs e) { try { await LoadMemoryAsync(); } catch (Exception ex) { SetStatus(ex.Message); } }
@@ -882,10 +920,11 @@ public partial class MainWindow : Window
 
     // ---------------- MCP ----------------
 
-    private async Task LoadMcpAsync()
+    private async Task LoadMcpAsync(CancellationToken ct = default)
     {
         if (_api == null) return;
-        var root = await _api.GetAsync("/api/mcp");
+        var root = await _api.GetAsync("/api/mcp", ct);
+        ct.ThrowIfCancellationRequested();
         _mcpServers.Clear();
         McpList.Items.Clear();
         McpToolsList.Items.Clear();
@@ -977,10 +1016,11 @@ public partial class MainWindow : Window
 
     // ---------------- tools, agents ----------------
 
-    private async Task LoadToolsAsync()
+    private async Task LoadToolsAsync(CancellationToken ct = default)
     {
         if (_api == null) return;
-        var arr = await _api.GetAsync("/api/tools");
+        var arr = await _api.GetAsync("/api/tools", ct);
+        ct.ThrowIfCancellationRequested();
         ToolList.Items.Clear();
         if (arr.ValueKind != JsonValueKind.Array) return;
         foreach (var t in arr.EnumerateArray())
@@ -1000,10 +1040,11 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task LoadAgentsAsync()
+    private async Task LoadAgentsAsync(CancellationToken ct = default)
     {
         if (_api == null) return;
-        var arr = await _api.GetAsync("/api/agents");
+        var arr = await _api.GetAsync("/api/agents", ct);
+        ct.ThrowIfCancellationRequested();
         AgentList.Items.Clear();
         AgentCombo.Items.Clear();
         if (arr.ValueKind != JsonValueKind.Array) return;
@@ -1041,10 +1082,11 @@ public partial class MainWindow : Window
 
     // ---------------- providers ----------------
 
-    private async Task LoadProvidersAsync()
+    private async Task LoadProvidersAsync(CancellationToken ct = default)
     {
         if (_api == null) return;
-        var arr = await _api.GetAsync("/api/providers");
+        var arr = await _api.GetAsync("/api/providers", ct);
+        ct.ThrowIfCancellationRequested();
         _providers.Clear();
         ProviderList.Items.Clear();
         foreach (var p in arr.EnumerateArray())
@@ -1112,10 +1154,11 @@ public partial class MainWindow : Window
 
     // ---------------- voice ----------------
 
-    private async Task LoadVoiceStatusAsync()
+    private async Task LoadVoiceStatusAsync(CancellationToken ct = default)
     {
         if (_api == null) return;
-        var s = await _api.GetAsync("/api/voice/status");
+        var s = await _api.GetAsync("/api/voice/status", ct);
+        ct.ThrowIfCancellationRequested();
         var recording = s.TryGetProperty("recording", out var r) && r.ValueKind == JsonValueKind.True;
         VoiceStatusText.Text = recording ? "● Идёт запись…" : "Запись не запущена";
         VoiceStatusText.Foreground = recording ? Brush.Parse("#F87171") : Brush.Parse("#8D97AA");
@@ -1171,13 +1214,15 @@ public partial class MainWindow : Window
 
     // ---------------- monitor, log, settings ----------------
 
-    private async Task RefreshStateAsync()
+    private async Task RefreshStateAsync(CancellationToken ct = default)
     {
         if (_api == null) return;
-        var state = await _api.GetAsync("/api/state");
-        var system = await _api.GetAsync("/api/system");
-        MonitorText.Text = "STATE\n" + JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true }) +
-                           "\n\nSYSTEM\n" + JsonSerializer.Serialize(system, new JsonSerializerOptions { WriteIndented = true });
+        var state = await _api.GetAsync("/api/state", ct);
+        ct.ThrowIfCancellationRequested();
+        var system = await _api.GetAsync("/api/system", ct);
+        ct.ThrowIfCancellationRequested();
+        MonitorText.Text = "STATE\n" + JsonSerializer.Serialize(state, DisplayJson) +
+                           "\n\nSYSTEM\n" + JsonSerializer.Serialize(system, DisplayJson);
         MonitorUpdated.Text = "обновлено " + DateTime.Now.ToString("HH:mm:ss");
         if (state.TryGetProperty("counts", out var counts))
         {
@@ -1198,10 +1243,11 @@ public partial class MainWindow : Window
         while (LogList.Items.Count > 400) LogList.Items.RemoveAt(LogList.Items.Count - 1);
     }
 
-    private async Task LoadLogAsync()
+    private async Task LoadLogAsync(CancellationToken ct = default)
     {
         if (_api == null) return;
-        var arr = await _api.GetAsync("/api/audit");
+        var arr = await _api.GetAsync("/api/audit", ct);
+        ct.ThrowIfCancellationRequested();
         LogList.Items.Clear();
         if (arr.ValueKind == JsonValueKind.Array)
         {
@@ -1214,13 +1260,20 @@ public partial class MainWindow : Window
     private void OnLogRefreshClick(object? sender, RoutedEventArgs e) => _ = LoadLogAsync();
     private void OnLogClearClick(object? sender, RoutedEventArgs e) => LogList.Items.Clear();
 
-    private async Task LoadConfigAsync()
+    private async Task LoadConfigAsync(CancellationToken ct = default)
     {
         if (_api == null) return;
-        var cfg = await _api.GetAsync("/api/config");
+        var cfg = await _api.GetAsync("/api/config", ct);
+        ct.ThrowIfCancellationRequested();
         SettingsWorkspaceBox.Text = S(cfg, "workspace_root");
         SettingsApiText.Text = $"API: {_backend.BaseUrl} (loopback)";
         SettingsConfigText.Text = $"Конфигурация: {_backend.ConfigPath}";
+        if (cfg.TryGetProperty("permissions", out var permissions)
+            && permissions.TryGetProperty("auto_approve_tools", out var auto)
+            && auto.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            SetAutoApproveCheck(auto.GetBoolean());
+        }
     }
 
     private async void OnSettingsSaveClick(object? sender, RoutedEventArgs e)
@@ -1245,6 +1298,94 @@ public partial class MainWindow : Window
     }
 
     private void OnApprovalClick(object? sender, RoutedEventArgs e) { }
+
+    private void SetAutoApproveCheck(bool value)
+    {
+        _suppressAutoApproveToggle = true;
+        AutoApproveCheck.IsChecked = value;
+        _suppressAutoApproveToggle = false;
+    }
+
+    private async void OnAutoApproveChanged(object? sender, RoutedEventArgs e)
+    {
+        if (_suppressAutoApproveToggle || _api == null) return;
+        var want = AutoApproveCheck.IsChecked == true;
+        if (want && !await ConfirmAutoApproveAsync())
+        {
+            SetAutoApproveCheck(false);
+            return;
+        }
+        try
+        {
+            var result = await _api.PostAsync("/api/permissions/auto-approve", new { enabled = want });
+            var resolved = result.ValueKind == JsonValueKind.Object && result.TryGetProperty("resolved_pending", out var rp) && rp.ValueKind == JsonValueKind.Number
+                ? rp.GetInt64()
+                : 0;
+            if (want)
+            {
+                ApprovalPanel.IsVisible = false;
+                _approvalId = null;
+                SetStatus(resolved > 0
+                    ? $"Авто-подтверждение включено. Уже разрешено запросов: {resolved}."
+                    : "Авто-подтверждение включено: агент работает без остановок на подтверждения.");
+            }
+            else
+            {
+                SetStatus("Авто-подтверждение выключено: опасные действия снова требуют подтверждения.");
+            }
+        }
+        catch (Exception ex)
+        {
+            SetAutoApproveCheck(!want);
+            SetStatus("Авто-подтверждение: " + ex.Message);
+        }
+    }
+
+    private async Task<bool> ConfirmAutoApproveAsync()
+    {
+        var dialog = new Window
+        {
+            Title = "Разрешить все действия?",
+            Width = 520,
+            Height = 290,
+            CanResize = false,
+            ShowInTaskbar = false,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+        };
+        var accepted = false;
+        var panel = new StackPanel { Margin = new Thickness(22), Spacing = 12 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = "Агент будет выполнять команды, записывать файлы и вызывать системные действия без отдельных подтверждений.",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 13,
+            FontWeight = FontWeight.SemiBold,
+        });
+        panel.Children.Add(new TextBlock
+        {
+            Text = "Жёсткие запреты сохраняются: выход за разрешённые каталоги, отключённые инструменты, deny-list команд и сетевой allowlist. Включайте это только для доверенных задач.",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12,
+            Foreground = Brush.Parse("#F5C48B"),
+        });
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+        var cancel = new Button { Content = "Отмена" };
+        var allow = new Button { Content = "Да, разрешить всё", Classes = { "accent" } };
+        cancel.Click += (_, _) => dialog.Close();
+        allow.Click += (_, _) => { accepted = true; dialog.Close(); };
+        buttons.Children.Add(cancel);
+        buttons.Children.Add(allow);
+        panel.Children.Add(buttons);
+        dialog.Content = panel;
+        await dialog.ShowDialog(this);
+        return accepted;
+    }
+
     private async void OnApproveClick(object? sender, RoutedEventArgs e) => await ResolveApprovalAsync(true);
     private async void OnDenyClick(object? sender, RoutedEventArgs e) => await ResolveApprovalAsync(false);
 

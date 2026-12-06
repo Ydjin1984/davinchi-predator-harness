@@ -6,7 +6,7 @@
 
 ```mermaid
 flowchart TD
-    U["Unit: 16<br/>context, memory, permissions, store, voice, DPAPI"] --> I["Integration: 7<br/>agent loop, approvals, cancel, delegate, MCP stdio/http"]
+    U["Unit: 17<br/>context, memory, permissions, store, voice, DPAPI"] --> I["Integration: 7<br/>agent loop, approvals, cancel, delegate, MCP stdio/http"]
     I --> M["Manual E2E: GUI + Kibborg 8091"]
     M --> V["Manual voice: русский WAV -> Whisper"]
     V --> R["Release build / smoke"]
@@ -18,7 +18,7 @@ flowchart TD
 
 ```text
 cargo test -p davinci-core --lib
-running 16 tests ... 16 passed; 0 failed
+running 17 tests ... 17 passed; 0 failed
 ```
 
 Покрыто:
@@ -33,6 +33,7 @@ running 16 tests ... 16 passed; 0 failed
 | `permissions::denies_path_escape` | path traversal |
 | `permissions::asks_for_write` | approval на запись |
 | `permissions::denies_network_by_default` | сетевая политика |
+| `permissions::auto_approve_skips_ask_but_keeps_hard_denials` | авто-подтверждение не отменяет жёсткие запреты |
 | `store::session_task_roundtrip` | сессии/задачи |
 | `store::memory_search_works` | FTS |
 | `store::approvals_roundtrip` | approvals |
@@ -129,7 +130,7 @@ CLI transcribe: 597 ms
 
 ## 8. Итог
 
-- 23 автоматических теста: 16 unit + 7 integration, все pass.
+- 24 автоматических теста: 17 unit + 7 integration, все pass.
 - Реальный локальный LLM, GUI, approvals, память, MCP, русский STT — проверены.
 - Release-сборка запускается и работает.
 - Продукт не объявляется полностью готовым по пунктам «installer/signing/полная локализация».
