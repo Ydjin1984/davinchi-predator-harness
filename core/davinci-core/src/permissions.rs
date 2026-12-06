@@ -69,13 +69,15 @@ impl PermissionManager {
         }
 
         if let Some(path) = extract_path(args) {
-            let normalized = normalize_allowed_path(&path, &cfg.allowed_roots)?;
-            if !is_inside_roots(&normalized, &cfg.allowed_roots) {
-                return Ok(PermissionCheck {
-                    decision: Decision::Deny,
-                    reason: format!("путь вне разрешённых каталогов: {}", normalized.display()),
-                    normalized_input: args.clone(),
-                });
+            if !cfg.full_fs_access {
+                let normalized = normalize_allowed_path(&path, &cfg.allowed_roots)?;
+                if !is_inside_roots(&normalized, &cfg.allowed_roots) {
+                    return Ok(PermissionCheck {
+                        decision: Decision::Deny,
+                        reason: format!("путь вне разрешённых каталогов: {}", normalized.display()),
+                        normalized_input: args.clone(),
+                    });
+                }
             }
         }
 
@@ -260,6 +262,27 @@ mod tests {
         let m = manager();
         let c = m.check("fs_write", ToolPermission::WorkspaceWrite, &json!({"path":"C:\\work\\a.txt"})).await.unwrap();
         assert_eq!(c.decision, Decision::Ask);
+    }
+
+    #[tokio::test]
+    async fn full_fs_access_lifts_root_check_only() {
+        let m = PermissionManager::new(PermissionsConfig {
+            allowed_roots: vec!["C:\\work".into()],
+            full_fs_access: true,
+            ..Default::default()
+        });
+        let read = m
+            .check("fs_read", ToolPermission::ReadOnly, &json!({"path":"D:\\other\\a.txt"}))
+            .await
+            .unwrap();
+        assert_eq!(read.decision, Decision::Allow);
+
+        // Hard denials still apply even with unrestricted disk access.
+        let shell = m
+            .check("shell_run", ToolPermission::ApprovalRequired, &json!({"command":"diskpart"}))
+            .await
+            .unwrap();
+        assert_eq!(shell.decision, Decision::Deny);
     }
 
     #[tokio::test]

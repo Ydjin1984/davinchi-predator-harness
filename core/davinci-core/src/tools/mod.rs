@@ -120,7 +120,9 @@ pub fn resolve_path(ctx: &ToolContext, raw: &str) -> Result<PathBuf> {
     let path = PathBuf::from(raw);
     let candidate = if path.is_absolute() { path } else { ctx.workspace.join(path) };
     let normalized = crate::permissions::normalize_path(&candidate);
-    if !crate::permissions::is_inside_roots(&normalized, &ctx.config.permissions.allowed_roots) {
+    if !ctx.config.permissions.full_fs_access
+        && !crate::permissions::is_inside_roots(&normalized, &ctx.config.permissions.allowed_roots)
+    {
         return Err(HarnessError::PermissionDenied(format!(
             "путь вне разрешённых каталогов: {}",
             normalized.display()

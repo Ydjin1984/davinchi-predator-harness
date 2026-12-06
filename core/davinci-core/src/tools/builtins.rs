@@ -72,9 +72,9 @@ impl Tool for FsRead {
     fn def(&self) -> ToolDef {
         def(
             "fs_read",
-            "Прочитать текстовый файл из разрешённого каталога. Возвращает содержимое и признак обрезки.",
+            "Прочитать текстовый файл. Путь абсолютный или относительно рабочей папки. Возвращает содержимое и признак обрезки.",
             json!({"type":"object","properties":{
-                "path":{"type":"string","description":"Путь относительно workspace или абсолютный внутри разрешённых корней"},
+                "path":{"type":"string","description":"Абсолютный путь или путь относительно рабочей папки"},
                 "max_bytes":{"type":"integer","default":200000}
             },"required":["path"]}),
             ToolPermission::ReadOnly,
@@ -114,7 +114,7 @@ impl Tool for FsWrite {
     fn def(&self) -> ToolDef {
         def(
             "fs_write",
-            "Создать или полностью перезаписать текстовый файл в разрешённом каталоге.",
+            "Создать или полностью перезаписать текстовый файл.",
             json!({"type":"object","properties":{
                 "path":{"type":"string"},
                 "content":{"type":"string"},
@@ -147,7 +147,7 @@ impl Tool for FsList {
     fn def(&self) -> ToolDef {
         def(
             "fs_list",
-            "Показать файлы и каталоги в разрешённом каталоге (до 500 записей).",
+            "Показать файлы и каталоги (до 500 записей).",
             json!({"type":"object","properties":{
                 "path":{"type":"string","default":"."},
                 "depth":{"type":"integer","default":2}
@@ -194,7 +194,7 @@ impl Tool for FsSearch {
     fn def(&self) -> ToolDef {
         def(
             "fs_search",
-            "Найти строку в текстовых файлах workspace (без .git, node_modules, target).",
+            "Найти строку в текстовых файлах каталога (без .git, node_modules, target).",
             json!({"type":"object","properties":{
                 "query":{"type":"string"},
                 "path":{"type":"string","default":"."},
@@ -254,7 +254,7 @@ impl Tool for ShellRun {
     fn def(&self) -> ToolDef {
         def(
             "shell_run",
-            "Выполнить команду PowerShell в разрешённом каталоге. Требует подтверждения по политике.",
+            "Выполнить команду PowerShell. Требует подтверждения по политике.",
             json!({"type":"object","properties":{
                 "command":{"type":"string"},
                 "cwd":{"type":"string"},

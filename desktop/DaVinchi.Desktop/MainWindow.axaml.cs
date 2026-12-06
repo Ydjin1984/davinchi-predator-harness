@@ -1,9 +1,11 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using DaVinchi.Desktop.Services;
 using System;
@@ -46,6 +48,11 @@ public partial class MainWindow : Window
     private int _sectionLoadVersion;
     private bool _suppressAutoApproveToggle;
     private DebugWindow? _debugWindow;
+    private string _assistantRaw = "";
+    private string _workspace = "";
+    private bool _fullFsAccess;
+    private bool _suppressFullFsToggle;
+    private readonly List<string> _transcript = new();
 
     private static readonly JsonSerializerOptions DisplayJson = new()
     {
@@ -70,6 +77,7 @@ public partial class MainWindow : Window
         var buildLabel = buildTime == default ? "build unknown" : $"build {buildTime:yyyy-MM-dd HH:mm}";
         BuildInfoText.Text = $"v{version} · {buildLabel} · Rust core · Avalonia UI";
         AutoApproveCheck.IsCheckedChanged += OnAutoApproveChanged;
+        FullFsAccessCheck.IsCheckedChanged += OnFullFsAccessChanged;
         Loaded += OnLoaded;
         Closing += OnClosing;
         AgentCombo.SelectionChanged += (_, _) => UpdateModelBadge();
@@ -356,6 +364,7 @@ public partial class MainWindow : Window
             UpdateModelBadge();
         }
         MessagesPanel.Children.Clear();
+        _transcript.Clear();
         _assistantText = null;
         _assistantBubble = null;
         if (detail.TryGetProperty("messages", out var messages) && messages.ValueKind == JsonValueKind.Array)
@@ -458,11 +467,13 @@ public partial class MainWindow : Window
 
     private void StartAssistantBubble()
     {
+        _assistantRaw = "";
         _assistantText = new SelectableTextBlock { Text = "", TextWrapping = TextWrapping.Wrap, FontSize = 13, LineHeight = 20 };
         var stack = new StackPanel { Spacing = 6 };
-        stack.Children.Add(new TextBlock { Text = "DAVINCHI PREDATOR · AGENT", FontSize = 10, FontWeight = FontWeight.SemiBold, Foreground = Brush.Parse("#E11D2E") });
+        stack.Children.Add(MessageHeader("DAVINCHI PREDATOR · AGENT", "#E11D2E", () => _assistantRaw));
         stack.Children.Add(_assistantText);
         _assistantBubble = new Border { Classes = { "message" }, Child = stack };
+        AttachCopyMenu(_assistantBubble, () => _assistantRaw);
         MessagesPanel.Children.Add(_assistantBubble);
         ScrollToEnd();
     }
@@ -471,6 +482,7 @@ public partial class MainWindow : Window
     {
         if (string.IsNullOrEmpty(delta)) return;
         if (_assistantText == null) StartAssistantBubble();
+        _assistantRaw += delta;
         _assistantText!.Text = (_assistantText.Text ?? "") + delta;
         ScrollToEnd();
     }
@@ -479,31 +491,30 @@ public partial class MainWindow : Window
     {
         if (string.IsNullOrEmpty(text)) return;
         if (_assistantBubble == null) StartAssistantBubble();
+        _assistantRaw = text;
         var stack = new StackPanel { Spacing = 6 };
-        stack.Children.Add(new TextBlock { Text = "DAVINCHI PREDATOR · AGENT", FontSize = 10, FontWeight = FontWeight.SemiBold, Foreground = Brush.Parse("#E11D2E") });
+        stack.Children.Add(MessageHeader("DAVINCHI PREDATOR · AGENT", "#E11D2E", () => _assistantRaw));
         stack.Children.Add(MarkdownRenderer.Build(text));
         _assistantBubble!.Child = stack;
+        AttachCopyMenu(_assistantBubble, () => _assistantRaw);
         ScrollToEnd();
     }
 
     private void AddMessageBubble(string role, string text)
     {
         var isUser = role == "user";
+        var title = isUser ? "ВЫ" : role == "assistant" ? "DAVINCHI PREDATOR · AGENT" : role.ToUpperInvariant();
         var stack = new StackPanel { Spacing = 6 };
-        stack.Children.Add(new TextBlock
-        {
-            Text = isUser ? "ВЫ" : role == "assistant" ? "DAVINCHI PREDATOR · AGENT" : role.ToUpperInvariant(),
-            FontSize = 10,
-            FontWeight = FontWeight.SemiBold,
-            Foreground = isUser ? Brush.Parse("#60A5FA") : Brush.Parse("#E11D2E")
-        });
+        stack.Children.Add(MessageHeader(title, isUser ? "#60A5FA" : "#E11D2E", () => text));
         if (role == "assistant")
             stack.Children.Add(MarkdownRenderer.Build(text));
         else
             stack.Children.Add(new SelectableTextBlock { Text = text, TextWrapping = TextWrapping.Wrap, FontSize = 13, LineHeight = 20 });
         var border = new Border { Classes = { "message" }, Child = stack, HorizontalAlignment = isUser ? HorizontalAlignment.Right : HorizontalAlignment.Stretch, MaxWidth = isUser ? 820 : double.PositiveInfinity };
         if (isUser) border.Classes.Add("user");
+        AttachCopyMenu(border, () => text);
         MessagesPanel.Children.Add(border);
+        _transcript.Add($"{title}:\n{text}");
         ScrollToEnd();
     }
 
@@ -521,6 +532,73 @@ public partial class MainWindow : Window
         };
         MessagesPanel.Children.Add(border);
         ScrollToEnd();
+    }
+
+    private Control MessageHeader(string title, string color, Func<string> text)
+    {
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        grid.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 10,
+            FontWeight = FontWeight.SemiBold,
+            Foreground = Brush.Parse(color),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        var copy = new Button
+        {
+            Content = "⧉ Копировать",
+            FontSize = 10,
+            Padding = new Thickness(6, 0),
+            MinHeight = 18,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Foreground = Brush.Parse("#667085"),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        ToolTip.SetTip(copy, "Копировать это сообщение");
+        copy.Click += (_, _) => CopyToClipboard(text());
+        Grid.SetColumn(copy, 1);
+        grid.Children.Add(copy);
+        return grid;
+    }
+
+    private void AttachCopyMenu(Control target, Func<string> text)
+    {
+        var item = new MenuItem { Header = "Копировать сообщение" };
+        item.Click += (_, _) => CopyToClipboard(text());
+        target.ContextMenu = new ContextMenu { ItemsSource = new[] { item } };
+    }
+
+    private async void CopyToClipboard(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+        try
+        {
+            var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+            if (clipboard == null)
+            {
+                SetStatus("Буфер обмена недоступен.");
+                return;
+            }
+            await clipboard.SetTextAsync(text);
+            SetStatus("Скопировано в буфер обмена.");
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("ERROR", "clipboard copy failed", ex);
+            SetStatus("Копирование: " + ex.Message);
+        }
+    }
+
+    private void OnCopyChatClick(object? sender, RoutedEventArgs e)
+    {
+        if (_transcript.Count == 0)
+        {
+            SetStatus("Диалог пуст — копировать нечего.");
+            return;
+        }
+        CopyToClipboard(string.Join("\n\n", _transcript));
     }
 
     private void AddToolResultBubble(string name, string text)
@@ -575,7 +653,9 @@ public partial class MainWindow : Window
         _streaming = false;
         SendButton.IsEnabled = true;
         StopButton.IsEnabled = false;
-        ComposerHint.Text = "Разрешённый workspace; действия вне него требуют подтверждения.";
+        if (!string.IsNullOrWhiteSpace(_assistantRaw))
+            _transcript.Add("DAVINCHI PREDATOR · AGENT:\n" + _assistantRaw);
+        UpdateWorkspaceHint();
     }
 
     private void SetTaskStatus(string status)
@@ -1381,15 +1461,24 @@ public partial class MainWindow : Window
         if (_api == null) return;
         var cfg = await _api.GetAsync("/api/config", ct);
         ct.ThrowIfCancellationRequested();
-        SettingsWorkspaceBox.Text = S(cfg, "workspace_root");
+        _workspace = S(cfg, "workspace_root", _backend.Workspace);
+        SettingsWorkspaceBox.Text = _workspace;
         SettingsApiText.Text = $"API: {_backend.BaseUrl} (loopback)";
         SettingsConfigText.Text = $"Конфигурация: {_backend.ConfigPath}";
-        if (cfg.TryGetProperty("permissions", out var permissions)
-            && permissions.TryGetProperty("auto_approve_tools", out var auto)
-            && auto.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        if (cfg.TryGetProperty("permissions", out var permissions))
         {
-            SetAutoApproveCheck(auto.GetBoolean());
+            if (permissions.TryGetProperty("auto_approve_tools", out var auto)
+                && auto.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                SetAutoApproveCheck(auto.GetBoolean());
+            }
+            _fullFsAccess = permissions.TryGetProperty("full_fs_access", out var full)
+                && full.ValueKind == JsonValueKind.True;
+            _suppressFullFsToggle = true;
+            FullFsAccessCheck.IsChecked = _fullFsAccess;
+            _suppressFullFsToggle = false;
         }
+        UpdateWorkspaceHint();
     }
 
     private async void OnSettingsSaveClick(object? sender, RoutedEventArgs e)
@@ -1397,12 +1486,16 @@ public partial class MainWindow : Window
         if (_api == null) return;
         try
         {
-            await _api.PutAsync("/api/config/general", new
+            var saved = await _api.PutAsync("/api/config/general", new
             {
                 workspace_root = SettingsWorkspaceBox.Text,
-                language = (SettingsLanguageCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "ru"
+                language = (SettingsLanguageCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "ru",
+                full_fs_access = FullFsAccessCheck.IsChecked == true
             });
-            SetStatus("Настройки сохранены. Workspace применяется к новым задачам.");
+            _workspace = S(saved, "workspace_root", SettingsWorkspaceBox.Text ?? "");
+            _fullFsAccess = FullFsAccessCheck.IsChecked == true;
+            UpdateWorkspaceHint();
+            SetStatus("Настройки сохранены. Новая рабочая папка действует сразу.");
         }
         catch (Exception ex) { SetStatus(ex.Message); }
     }
@@ -1442,9 +1535,14 @@ public partial class MainWindow : Window
             {
                 ApprovalPanel.IsVisible = false;
                 _approvalId = null;
+                _fullFsAccess = true;
+                _suppressFullFsToggle = true;
+                FullFsAccessCheck.IsChecked = true;
+                _suppressFullFsToggle = false;
+                UpdateWorkspaceHint();
                 SetStatus(resolved > 0
-                    ? $"Авто-подтверждение включено. Уже разрешено запросов: {resolved}."
-                    : "Авто-подтверждение включено: агент работает без остановок на подтверждения.");
+                    ? $"Авто-подтверждение и доступ ко всему диску включены. Уже разрешено запросов: {resolved}."
+                    : "Авто-подтверждение и доступ ко всему диску включены: агент работает без остановок.");
             }
             else
             {
@@ -1458,13 +1556,19 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task<bool> ConfirmAutoApproveAsync()
+    private Task<bool> ConfirmAutoApproveAsync() => ConfirmAsync(
+        "Разрешить все действия?",
+        "Агент будет выполнять команды, записывать файлы и вызывать системные действия без отдельных подтверждений. Одновременно он получит доступ ко всей файловой системе, а не только к рабочей папке.",
+        "Жёсткие запреты сохраняются: отключённые инструменты, deny-list команд и сетевой allowlist. Включайте это только для доверенных задач.",
+        "Да, разрешить всё");
+
+    private async Task<bool> ConfirmAsync(string title, string body, string warning, string acceptLabel)
     {
         var dialog = new Window
         {
-            Title = "Разрешить все действия?",
-            Width = 520,
-            Height = 290,
+            Title = title,
+            Width = 560,
+            Height = 300,
             CanResize = false,
             ShowInTaskbar = false,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
@@ -1473,14 +1577,14 @@ public partial class MainWindow : Window
         var panel = new StackPanel { Margin = new Thickness(22), Spacing = 12 };
         panel.Children.Add(new TextBlock
         {
-            Text = "Агент будет выполнять команды, записывать файлы и вызывать системные действия без отдельных подтверждений.",
+            Text = body,
             TextWrapping = TextWrapping.Wrap,
             FontSize = 13,
             FontWeight = FontWeight.SemiBold,
         });
         panel.Children.Add(new TextBlock
         {
-            Text = "Жёсткие запреты сохраняются: выход за разрешённые каталоги, отключённые инструменты, deny-list команд и сетевой allowlist. Включайте это только для доверенных задач.",
+            Text = warning,
             TextWrapping = TextWrapping.Wrap,
             FontSize = 12,
             Foreground = Brush.Parse("#F5C48B"),
@@ -1492,7 +1596,7 @@ public partial class MainWindow : Window
             HorizontalAlignment = HorizontalAlignment.Right,
         };
         var cancel = new Button { Content = "Отмена" };
-        var allow = new Button { Content = "Да, разрешить всё", Classes = { "accent" } };
+        var allow = new Button { Content = acceptLabel, Classes = { "accent" } };
         cancel.Click += (_, _) => dialog.Close();
         allow.Click += (_, _) => { accepted = true; dialog.Close(); };
         buttons.Children.Add(cancel);
@@ -1501,6 +1605,92 @@ public partial class MainWindow : Window
         dialog.Content = panel;
         await dialog.ShowDialog(this);
         return accepted;
+    }
+
+    private async void OnPickWorkspaceClick(object? sender, RoutedEventArgs e) => await PickWorkspaceAsync(false);
+    private async void OnBrowseWorkspaceClick(object? sender, RoutedEventArgs e) => await PickWorkspaceAsync(true);
+
+    private async Task PickWorkspaceAsync(bool applyToSettings)
+    {
+        if (_api == null) return;
+        try
+        {
+            var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+            {
+                Title = "Выберите рабочую папку",
+                AllowMultiple = false,
+            });
+            var path = folders.Count > 0 ? folders[0].TryGetLocalPath() : null;
+            if (string.IsNullOrWhiteSpace(path)) return;
+            await ApplyWorkspaceAsync(path, applyToSettings);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("ERROR", "workspace picker failed", ex);
+            SetStatus("Выбор папки: " + ex.Message);
+        }
+    }
+
+    private async Task ApplyWorkspaceAsync(string path, bool applyToSettings)
+    {
+        if (_api == null) return;
+        var saved = await _api.PutAsync("/api/config/general", new { workspace_root = path });
+        _workspace = S(saved, "workspace_root", path);
+        if (applyToSettings) SettingsWorkspaceBox.Text = _workspace;
+        UpdateWorkspaceHint();
+        SetStatus("Рабочая папка: " + _workspace);
+        DebugLog.Write("INFO", $"Workspace changed to {_workspace}");
+    }
+
+    private async void OnFullFsAccessChanged(object? sender, RoutedEventArgs e)
+    {
+        if (_suppressFullFsToggle || _api == null) return;
+        var want = FullFsAccessCheck.IsChecked == true;
+        if (want && !await ConfirmAsync(
+                "Открыть весь диск для агента?",
+                "Агент сможет читать и записывать файлы в любом каталоге: другие проекты, драйверы, инструменты, системные папки.",
+                "Это снимает ограничение рабочей папкой. Жёсткие запреты (deny-list команд, отключённые инструменты, сетевой allowlist) продолжают действовать. Включайте только на доверенной машине.",
+                "Да, открыть весь диск"))
+        {
+            _suppressFullFsToggle = true;
+            FullFsAccessCheck.IsChecked = false;
+            _suppressFullFsToggle = false;
+            return;
+        }
+        try
+        {
+            await _api.PutAsync("/api/config/general", new { full_fs_access = want });
+            _fullFsAccess = want;
+            UpdateWorkspaceHint();
+            SetStatus(want
+                ? "Доступ ко всей файловой системе включён."
+                : "Доступ снова ограничен рабочей папкой.");
+            DebugLog.Write("INFO", $"Full FS access: {want}");
+        }
+        catch (Exception ex)
+        {
+            _suppressFullFsToggle = true;
+            FullFsAccessCheck.IsChecked = !want;
+            _suppressFullFsToggle = false;
+            SetStatus("Доступ к диску: " + ex.Message);
+        }
+    }
+
+    private void UpdateWorkspaceHint()
+    {
+        var ws = string.IsNullOrWhiteSpace(_workspace) ? _backend.Workspace : _workspace;
+        if (_fullFsAccess)
+        {
+            WorkspaceHint.Text = "доступ: вся файловая система";
+            WorkspaceHint.Foreground = Brush.Parse("#F5C48B");
+            ComposerHint.Text = "Доступ ко всей файловой системе. Жёсткие запреты команд и сети действуют.";
+        }
+        else
+        {
+            WorkspaceHint.Text = "workspace: " + Shorten(ws, 64);
+            WorkspaceHint.Foreground = Brush.Parse("#8D97AA");
+            ComposerHint.Text = "Рабочая папка: " + Shorten(ws, 90) + " · действия вне неё запрещены.";
+        }
     }
 
     private async void OnApproveClick(object? sender, RoutedEventArgs e) => await ResolveApprovalAsync(true);

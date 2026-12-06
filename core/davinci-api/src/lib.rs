@@ -285,6 +285,7 @@ async fn put_config(State(state): State<AppState>, Json(mut cfg): Json<AppConfig
 struct GeneralConfigBody {
     workspace_root: Option<String>,
     language: Option<String>,
+    full_fs_access: Option<bool>,
 }
 
 async fn put_general_config(State(state): State<AppState>, Json(body): Json<GeneralConfigBody>) -> Result<Json<Value>, ApiError> {
@@ -300,9 +301,26 @@ async fn put_general_config(State(state): State<AppState>, Json(body): Json<Gene
         if let Some(l) = &body.language {
             c.ui.language = l.clone();
         }
+        if let Some(full) = body.full_fs_access {
+            c.permissions.full_fs_access = full;
+        }
     })?;
     state.runtime.reload().await?;
-    Ok(Json(json!({"ok": true})))
+    if let Some(full) = body.full_fs_access {
+        state.runtime.store.audit(
+            "user",
+            "permissions.full_fs_access",
+            json!({"enabled": full}),
+            "ok",
+        )?;
+    }
+    let cfg = state.runtime.app_config();
+    Ok(Json(json!({
+        "ok": true,
+        "workspace_root": cfg.workspace_root,
+        "full_fs_access": cfg.permissions.full_fs_access,
+        "allowed_roots": cfg.permissions.allowed_roots,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -337,10 +355,14 @@ async fn set_auto_approve(
     State(state): State<AppState>,
     Json(body): Json<AutoApproveBody>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .runtime
-        .config
-        .update(|c| c.permissions.auto_approve_tools = body.enabled)?;
+    state.runtime.config.update(|c| {
+        c.permissions.auto_approve_tools = body.enabled;
+        // The user's "allow everything without asking" switch is also the
+        // request for unrestricted disk access: one decision, one consequence.
+        if body.enabled {
+            c.permissions.full_fs_access = true;
+        }
+    })?;
     state.runtime.reload().await?;
     state.runtime.store.audit(
         "user",
@@ -367,6 +389,7 @@ async fn set_auto_approve(
     Ok(Json(json!({
         "ok": true,
         "enabled": body.enabled,
+        "full_fs_access": body.enabled || state.runtime.app_config().permissions.full_fs_access,
         "resolved_pending": resolved_pending,
     })))
 }

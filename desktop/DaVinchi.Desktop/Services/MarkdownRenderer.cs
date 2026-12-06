@@ -61,7 +61,7 @@ public static class MarkdownRenderer
             {
                 var level = line.TakeWhile(c => c == '#').Count();
                 var text = line.TrimStart('#').Trim();
-                panel.Children.Add(new TextBlock
+                panel.Children.Add(new SelectableTextBlock
                 {
                     Text = text,
                     FontSize = level <= 2 ? 18 : 15,
@@ -95,7 +95,7 @@ public static class MarkdownRenderer
             i++;
         }
         if (panel.Children.Count == 0)
-            panel.Children.Add(new TextBlock { Text = markdown ?? "", TextWrapping = TextWrapping.Wrap });
+            panel.Children.Add(new SelectableTextBlock { Text = markdown ?? "", TextWrapping = TextWrapping.Wrap });
         return panel;
     }
 
@@ -171,7 +171,7 @@ public static class MarkdownRenderer
 
     private static TextBlock InlineText(string text)
     {
-        var tb = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 13, LineHeight = 20 };
+        var tb = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 13, LineHeight = 20 };
         var pos = 0;
         foreach (Match m in InlinePattern.Matches(text))
         {
@@ -189,7 +189,7 @@ public static class MarkdownRenderer
 
     private static Control CodeBlock(string code, string lang)
     {
-        var text = new TextBlock
+        var text = new SelectableTextBlock
         {
             FontFamily = new FontFamily("Cascadia Mono, Consolas"),
             FontSize = 12,
