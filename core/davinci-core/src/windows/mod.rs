@@ -2,6 +2,9 @@
 //! launch, notifications and UI Automation. Every mutating action is gated by
 //! the Permission Manager before it reaches this module.
 
+mod uia;
+pub use uia::*;
+
 use crate::error::{HarnessError, Result};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -279,7 +282,7 @@ pub async fn gpu_status() -> Value {
     }
 }
 
-async fn run_powershell(script: &str, timeout_secs: u64) -> Result<String> {
+pub(crate) async fn run_powershell(script: &str, timeout_secs: u64) -> Result<String> {
     // Keep Windows PowerShell output UTF-8 for Russian window titles and UI
     // Automation names, and suppress CLIXML progress on stderr.
     let wrapped = format!(
@@ -324,7 +327,7 @@ fn base64_wide(s: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(utf16)
 }
 
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.into()
     } else {

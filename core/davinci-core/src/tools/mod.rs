@@ -1,4 +1,5 @@
 pub mod builtins;
+pub mod selfext;
 
 use crate::config::AppConfig;
 use crate::error::{HarnessError, Result};
@@ -68,6 +69,9 @@ impl ToolRegistry {
     pub fn with_builtins() -> Self {
         let reg = Self::empty();
         for t in builtins::all() {
+            reg.register(t);
+        }
+        for t in selfext::all() {
             reg.register(t);
         }
         reg

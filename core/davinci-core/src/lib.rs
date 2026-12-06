@@ -16,6 +16,7 @@ pub mod memory;
 pub mod model;
 pub mod orchestrator;
 pub mod permissions;
+pub mod skills;
 pub mod scheduler;
 pub mod secrets;
 pub mod store;

@@ -32,6 +32,8 @@ flowchart LR
 | Безопасность | рабочая папка или режим «весь диск», approvals, DPAPI, loopback-only API, audit, опциональное авто-подтверждение |
 | Голос | WASAPI capture, VAD, whisper.cpp, RU/EN, PTT Ctrl+Alt+Space |
 | GUI | 11 разделов, Markdown, таблицы, код, метрики, tray |
+| Самоулучшение | self_status, config_set, provider_upsert/test, mcp_upsert/control, agent_update, self_verify |
+| Computer use | UI Automation: windows_list, window_activate, ui_find/read/click/type/keys/wait |
 | Диагностика | кнопка Debug, live-журнал, файловые логи, переключение debug/trace |
 | Метрики | контекст used/left, prompt/generation tok/s, TTFT, отправлено/получено |
 | API | Axum + SSE, токен, CLI |
@@ -78,6 +80,33 @@ davinchi-predator
 ```
 
 В Linux-сборке работают чат, провайдеры, память, MCP, задачи, метрики и Debug. Windows-специфичные инструменты (PowerShell, UI Automation, screenshot, clipboard) возвращают ошибку; push-to-talk отключён. Данные лежат в `~/.local/share/davinchi/DaVinchiDictator`.
+
+
+## Самоулучшение и управление компьютером
+
+```mermaid
+flowchart LR
+    U["Просьба пользователя"] --> S["self_status"]
+    S --> C["provider_upsert / mcp_upsert / agent_update / config_set"]
+    C --> V["self_verify + provider_test"]
+    V -->|ok| R["memory_save + отчёт"]
+    V -->|fail| B["откат к снимку"]
+```
+
+Агент умеет менять собственный runtime по просьбе: подключить MCP-сервер, добавить LLM-провайдера, сменить модель или системный промпт, изменить рабочую папку и разрешения. Каждое изменение проходит через снимок состояния, профильную проверку и откат при ошибке; методика лежит в скилле `self-improvement` и подмешивается в системный промпт.
+
+Управление Windows идёт через дерево доступности, а не по скриншотам:
+
+```powershell
+windows_list                                  # найти окно
+window_activate { "title": "Notepad" }         # вывести вперёд
+ui_find { "title": "Notepad", "control_type": "edit" }
+ui_type { "title": "Notepad", "control_type": "edit", "text": "привет" }
+ui_keys { "title": "Notepad", "keys": "^s" }  # Ctrl+S
+ui_find { "title": "Notepad", "name": "Сохранить" }  # проверить результат
+```
+
+Скиллы `self-improvement` и `computer-use` встроены в бинарь и доступны через `skill_list` / `skill_read`.
 
 ## Локальная модель
 

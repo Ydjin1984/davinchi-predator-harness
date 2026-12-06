@@ -11,6 +11,18 @@ flowchart LR
     E --> F["Release 0.1.0"]
 ```
 
+## [0.2.0] — 2026-12-06
+
+### Added
+
+- Самоулучшение: `self_status`, `config_set`, `provider_upsert`, `provider_test`, `mcp_upsert`, `mcp_control`, `agent_update`, `self_verify`. Агент по просьбе подключает MCP-серверы, добавляет провайдеров, меняет свой промпт и настройки; каждое изменение идёт по схеме: снимок → изменение → проверка → откат.
+- Computer use через UI Automation, без скриншотов: `ui_find`, `ui_read`, `ui_click`, `ui_type`, `ui_keys`, `ui_wait`, `window_activate`, `window_close`. Поиск по `name`/`contains`, `automation_id`, `control_type`, `class_name`; действия через Invoke/Value/Toggle/Selection/Expand, клик по области как fallback.
+- Встроенные скиллы `self-improvement` и `computer-use`, инструменты `skill_list`/`skill_read`; методики подмешиваются в системный промпт.
+
+### Changed
+
+- Системный промпт содержит блоки «САМОУЛУЧШЕНИЕ» и «УПРАВЛЕНИЕ КОМПЬЮТЕРОМ» и индекс скиллов.
+
 ## [0.1.1] — 2026-12-06
 
 ### Added

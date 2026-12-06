@@ -24,6 +24,16 @@ pub fn all() -> Vec<Arc<dyn Tool>> {
         Arc::new(Screenshot),
         Arc::new(WindowsList),
         Arc::new(UiTree),
+        Arc::new(UiFind),
+        Arc::new(UiRead),
+        Arc::new(UiClick),
+        Arc::new(UiType),
+        Arc::new(UiKeys),
+        Arc::new(UiWait),
+        Arc::new(WindowActivate),
+        Arc::new(WindowClose),
+        Arc::new(SkillList),
+        Arc::new(SkillRead),
         Arc::new(AppOpen),
         Arc::new(SystemNotify),
         Arc::new(SystemInfo),
@@ -527,6 +537,258 @@ impl Tool for UiTree {
     async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         let depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(3).min(8) as u32;
         Ok(ToolOutput::ok_json(crate::windows::ui_tree(depth).await?))
+    }
+}
+
+
+fn uia_selector(args: &Value) -> Value {
+    json!({
+        "window": args.get("window").cloned().unwrap_or(Value::Null),
+        "title": args.get("title").cloned().unwrap_or(Value::Null),
+        "name": args.get("name").cloned().unwrap_or(Value::Null),
+        "automation_id": args.get("automation_id").cloned().unwrap_or(Value::Null),
+        "control_type": args.get("control_type").cloned().unwrap_or(Value::Null),
+        "class_name": args.get("class_name").cloned().unwrap_or(Value::Null),
+        "contains": args.get("contains").and_then(|v| v.as_bool()).unwrap_or(false),
+        "limit": args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20),
+    })
+}
+
+fn uia_selector_schema() -> Value {
+    json!({
+        "window": {"type":"string","description":"HWND в hex из windows_list; без него берётся окно по title или активное"},
+        "title": {"type":"string","description":"Подстрока заголовка окна"},
+        "name": {"type":"string","description":"Имя элемента (Name)"},
+        "automation_id": {"type":"string","description":"AutomationId элемента"},
+        "control_type": {"type":"string","description":"button, edit, text, menuitem, checkbox, combobox, listitem, tabitem, window, pane, document..."},
+        "class_name": {"type":"string","description":"Класс элемента"},
+        "contains": {"type":"boolean","default":false,"description":"Искать name по подстроке, а не по точному совпадению"},
+        "limit": {"type":"integer","default":20}
+    })
+}
+
+pub struct UiFind;
+#[async_trait]
+impl Tool for UiFind {
+    fn def(&self) -> ToolDef {
+        def(
+            "ui_find",
+            "Найти элементы интерфейса в окне через UI Automation и вернуть их свойства и доступные действия. Это основной способ «увидеть» окно без скриншотов.",
+            json!({"type":"object","properties": uia_selector_schema()}),
+            ToolPermission::ReadOnly,
+        )
+    }
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        Ok(ToolOutput::ok_json(crate::windows::ui_find(uia_selector(&args)).await?))
+    }
+}
+
+pub struct UiRead;
+#[async_trait]
+impl Tool for UiRead {
+    fn def(&self) -> ToolDef {
+        def(
+            "ui_read",
+            "Прочитать текст первого подходящего элемента: содержимое документа/поля или его имя.",
+            json!({"type":"object","properties": uia_selector_schema()}),
+            ToolPermission::ReadOnly,
+        )
+    }
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        Ok(ToolOutput::ok_json(crate::windows::ui_read(uia_selector(&args)).await?))
+    }
+}
+
+pub struct UiClick;
+#[async_trait]
+impl Tool for UiClick {
+    fn def(&self) -> ToolDef {
+        let mut schema = uia_selector_schema();
+        schema["action"] = json!({
+            "type":"string",
+            "enum":["invoke","toggle","select","expand","collapse","focus","click"],
+            "default":"invoke",
+            "description":"Что сделать с элементом. click — клик мышью по центру, если нет Invoke"
+        });
+        def(
+            "ui_click",
+            "Нажать элемент окна: invoke/toggle/select/expand/collapse/focus, либо клик по его области.",
+            json!({"type":"object","properties": schema}),
+            ToolPermission::ApprovalRequired,
+        )
+    }
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let mut params = uia_selector(&args);
+        params["action"] = args.get("action").cloned().unwrap_or_else(|| json!("invoke"));
+        Ok(ToolOutput::ok_json(crate::windows::ui_click(params).await?))
+    }
+}
+
+pub struct UiType;
+#[async_trait]
+impl Tool for UiType {
+    fn def(&self) -> ToolDef {
+        let mut schema = uia_selector_schema();
+        schema["text"] = json!({"type":"string","description":"Текст для ввода"});
+        def(
+            "ui_type",
+            "Ввести текст в поле: через ValuePattern, а если поле его не поддерживает — через эмуляцию клавиатуры.",
+            json!({"type":"object","properties": schema, "required":["text"]}),
+            ToolPermission::ApprovalRequired,
+        )
+    }
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let text = args.get("text").and_then(|v| v.as_str()).ok_or_else(|| HarnessError::InvalidInput("text is required".into()))?;
+        let mut params = uia_selector(&args);
+        params["text"] = json!(text);
+        params["text_sendkeys"] = json!(crate::windows::escape_sendkeys(text));
+        Ok(ToolOutput::ok_json(crate::windows::ui_type(params).await?))
+    }
+}
+
+pub struct UiKeys;
+#[async_trait]
+impl Tool for UiKeys {
+    fn def(&self) -> ToolDef {
+        def(
+            "ui_keys",
+            "Отправить сочетание клавиш в окно (синтаксис SendKeys: {ENTER}, {TAB}, ^s, %{F4}). Сначала активирует окно.",
+            json!({"type":"object","properties":{
+                "window":{"type":"string","description":"HWND в hex"},
+                "title":{"type":"string","description":"Подстрока заголовка окна"},
+                "keys":{"type":"string","description":"SendKeys-строка, например ^s или {ENTER}"}
+            },"required":["keys"]}),
+            ToolPermission::ApprovalRequired,
+        )
+    }
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let keys = args.get("keys").and_then(|v| v.as_str()).ok_or_else(|| HarnessError::InvalidInput("keys is required".into()))?;
+        let params = json!({
+            "window": args.get("window").cloned().unwrap_or(Value::Null),
+            "title": args.get("title").cloned().unwrap_or(Value::Null),
+            "keys": keys,
+        });
+        Ok(ToolOutput::ok_json(crate::windows::ui_keys(params).await?))
+    }
+}
+
+pub struct WindowActivate;
+#[async_trait]
+impl Tool for WindowActivate {
+    fn def(&self) -> ToolDef {
+        def(
+            "window_activate",
+            "Вывести окно на передний план по HWND или подстроке заголовка.",
+            json!({"type":"object","properties":{
+                "window":{"type":"string","description":"HWND в hex"},
+                "title":{"type":"string","description":"Подстрока заголовка окна"}
+            }}),
+            ToolPermission::ApprovalRequired,
+        )
+    }
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let params = json!({
+            "window": args.get("window").cloned().unwrap_or(Value::Null),
+            "title": args.get("title").cloned().unwrap_or(Value::Null),
+        });
+        Ok(ToolOutput::ok_json(crate::windows::window_activate(params).await?))
+    }
+}
+
+pub struct WindowClose;
+#[async_trait]
+impl Tool for WindowClose {
+    fn def(&self) -> ToolDef {
+        def(
+            "window_close",
+            "Закрыть окно через WindowPattern (как нажатие «Закрыть»).",
+            json!({"type":"object","properties":{
+                "window":{"type":"string","description":"HWND в hex"},
+                "title":{"type":"string","description":"Подстрока заголовка окна"}
+            }}),
+            ToolPermission::ApprovalRequired,
+        )
+    }
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let params = json!({
+            "window": args.get("window").cloned().unwrap_or(Value::Null),
+            "title": args.get("title").cloned().unwrap_or(Value::Null),
+        });
+        Ok(ToolOutput::ok_json(crate::windows::window_close(params).await?))
+    }
+}
+
+pub struct UiWait;
+#[async_trait]
+impl Tool for UiWait {
+    fn def(&self) -> ToolDef {
+        let mut schema = uia_selector_schema();
+        schema["timeout_ms"] = json!({"type":"integer","default":10000,"description":"Сколько ждать появления элемента"});
+        def(
+            "ui_wait",
+            "Дождаться появления элемента в окне (опрос UI Automation). Возвращает найденный элемент.",
+            json!({"type":"object","properties": schema}),
+            ToolPermission::ReadOnly,
+        )
+    }
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let timeout = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10_000).min(120_000);
+        let deadline = std::time::Instant::now() + Duration::from_millis(timeout);
+        let selector = uia_selector(&args);
+        loop {
+            if let Ok(value) = crate::windows::ui_find(selector.clone()).await {
+                if value.get("count").and_then(|c| c.as_u64()).unwrap_or(0) > 0 {
+                    return Ok(ToolOutput::ok_json(value));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(HarnessError::Tool(format!("элемент не появился за {timeout} мс")));
+            }
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    }
+}
+
+
+pub struct SkillList;
+#[async_trait]
+impl Tool for SkillList {
+    fn def(&self) -> ToolDef {
+        def(
+            "skill_list",
+            "Список встроенных методик (скиллов): self-improvement, computer-use и другие.",
+            json!({"type":"object","properties":{}}),
+            ToolPermission::ReadOnly,
+        )
+    }
+    async fn execute(&self, _ctx: &ToolContext, _args: Value) -> Result<ToolOutput> {
+        Ok(ToolOutput::ok_json(crate::skills::list()))
+    }
+}
+
+pub struct SkillRead;
+#[async_trait]
+impl Tool for SkillRead {
+    fn def(&self) -> ToolDef {
+        def(
+            "skill_read",
+            "Прочитать методику целиком по имени (см. skill_list). Следуй шагам и чеклисту из неё.",
+            json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
+            ToolPermission::ReadOnly,
+        )
+    }
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let name = args.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+        match crate::skills::get(name) {
+            Some(skill) => Ok(ToolOutput::ok(skill.body)),
+            None => {
+                let available: Vec<&str> = crate::skills::SKILLS.iter().map(|s| s.name).collect();
+                Err(HarnessError::InvalidInput(format!(
+                    "unknown skill {name}; available: {}",
+                    available.join(", ")
+                )))
+            }
+        }
     }
 }
 
