@@ -40,7 +40,9 @@
     <Border Grid.Row="0" Background="#0E1116" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1">
       <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto" Margin="18,0">
         <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-          <Border Width="28" Height="28" CornerRadius="7" Background="{DynamicResource Accent}">
+          <Border x:Name="LogoToggle" Width="28" Height="28" CornerRadius="7" Background="{DynamicResource Accent}"
+                  Cursor="Hand" PointerPressed="OnLogoToggleClick"
+                  ToolTip.Tip="Свернуть или развернуть панель сессий">
             <TextBlock Text="D" FontWeight="Bold" FontSize="16" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
           </Border>
           <StackPanel Spacing="-2">
@@ -65,9 +67,14 @@
     </Border>
 
     <!-- body -->
-    <Grid Grid.Row="1" ColumnDefinitions="252,*,400">
+    <Grid Grid.Row="1" x:Name="BodyGrid">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="252" />
+        <ColumnDefinition Width="*" />
+        <ColumnDefinition Width="400" />
+      </Grid.ColumnDefinitions>
       <!-- left -->
-      <Border Grid.Column="0" Background="#0D1015" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,1,0">
+      <Border Grid.Column="0" x:Name="SidebarPanel" Background="#0D1015" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,1,0">
         <Grid RowDefinitions="Auto,*,Auto" Margin="12,14">
           <StackPanel Grid.Row="0" Spacing="6">
             <TextBlock Text="СЕССИИ" Classes="label" Margin="4,0,0,2" />

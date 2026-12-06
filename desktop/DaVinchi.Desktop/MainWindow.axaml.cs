@@ -52,6 +52,7 @@ public partial class MainWindow : Window
     private string _workspace = "";
     private bool _fullFsAccess;
     private bool _suppressFullFsToggle;
+    private bool _sidebarCollapsed;
     private readonly List<string> _transcript = new();
 
     private static readonly JsonSerializerOptions DisplayJson = new()
@@ -827,6 +828,18 @@ public partial class MainWindow : Window
             SetTaskStatus("RUNNING");
         }
         catch (Exception ex) { DebugLog.Write("ERROR", "Resume failed", ex); SetStatus("Продолжение: " + ex.Message); }
+    }
+
+    private void OnLogoToggleClick(object? sender, PointerPressedEventArgs e)
+    {
+        e.Handled = true;
+        _sidebarCollapsed = !_sidebarCollapsed;
+        BodyGrid.ColumnDefinitions[0].Width = new GridLength(_sidebarCollapsed ? 0 : 252);
+        SidebarPanel.IsVisible = !_sidebarCollapsed;
+        LogoToggle.Opacity = _sidebarCollapsed ? 0.65 : 1;
+        SetStatus(_sidebarCollapsed
+            ? "Панель сессий свёрнута. Нажмите «D», чтобы вернуть."
+            : "Панель сессий развёрнута.");
     }
 
     private void ShowChat()
