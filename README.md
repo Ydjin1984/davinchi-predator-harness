@@ -1,6 +1,6 @@
 # DaVinchi Predator Harness
 
-**Native Windows AI Harness** — самостоятельный агентный runtime с чатом, инструментами, памятью, MCP, голосом и локальным API. Rust core + Avalonia UI. Без Telegram и macOS.
+**Native Windows/Linux AI Harness** — самостоятельный агентный runtime с чатом, инструментами, памятью, MCP, голосом и локальным API. Rust core + Avalonia UI. Без Telegram и macOS.
 
 ![Главное окно](docs/screenshots/main-window.png)
 
@@ -37,6 +37,16 @@ flowchart LR
 | Диагностика | кнопка Debug, live-журнал, файловые логи, переключение debug/trace |
 | Метрики | контекст used/left, prompt/generation tok/s, TTFT, отправлено/получено |
 | API | Axum + SSE, токен, CLI |
+
+## Скачать
+
+Готовые сборки — в [Releases](https://github.com/Ydjin1984/davinchi-predator-harness/releases/latest):
+
+| Платформа | Файл |
+|---|---|
+| Windows 10/11 x64 | `DaVinchi-Predator-Harness-Setup.exe` |
+| Windows portable | `DaVinchi-Predator-Harness-portable.zip` |
+| Ubuntu / Debian x86-64 | `DaVinchi-Predator-Harness-linux-x64.deb` |
 
 ## Быстрый старт
 

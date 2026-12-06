@@ -29,6 +29,12 @@ public partial class MainWindow : Window
     private readonly CancellationTokenSource _cts = new();
     private string? _sessionId;
     private string? _taskId;
+    // A new chat is a draft until the first message creates a real session.
+    // While it is a draft, refreshes must never auto-select an older session.
+    private bool _draftChat;
+    private bool _sessionsLoadedOnce;
+    private bool _suppressSessionSelection;
+    private long _contextBudget;
     private string _taskStatus = "IDLE";
     private string? _approvalId;
     private SelectableTextBlock? _assistantText;
@@ -244,11 +250,22 @@ public partial class MainWindow : Window
         var envelope = ev.Data;
         var data = envelope.ValueKind == JsonValueKind.Object && envelope.TryGetProperty("data", out var inner) ? inner : envelope;
         var taskId = envelope.ValueKind == JsonValueKind.Object && envelope.TryGetProperty("task_id", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
+        var sessionId = envelope.ValueKind == JsonValueKind.Object && envelope.TryGetProperty("session_id", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : null;
         if (ev.Kind is not ("message.delta" or "task.usage" or "context.usage"))
             AddLogLine($"{DateTime.Now:HH:mm:ss}  {ev.Kind}  {Shorten(data.ToString(), 220)}");
         if (DebugLog.Verbose)
             DebugLog.Write("EVENT", $"{ev.Kind} task={taskId ?? "-"} {Shorten(data.ToString(), 1200)}");
-        if (taskId != null && _taskId != null && taskId != _taskId) return;
+
+        // Ignore events that do not belong to the conversation on screen. The
+        // old filter accepted everything while _taskId was null, so a task that
+        // finished after "New chat" repopulated the fresh chat and reopened the
+        // previous session.
+        if (taskId != null)
+        {
+            if (_taskId == null && !_streaming) return;
+            if (_taskId != null && taskId != _taskId) return;
+            if (_sessionId != null && sessionId != null && sessionId != _sessionId) return;
+        }
 
         switch (ev.Kind)
         {
@@ -322,31 +339,62 @@ public partial class MainWindow : Window
         if (_api == null) return;
         var arr = await _api.GetAsync("/api/sessions", ct);
         ct.ThrowIfCancellationRequested();
-        SessionsList.Items.Clear();
-        if (arr.ValueKind != JsonValueKind.Array) return;
-        foreach (var s in arr.EnumerateArray())
+        string? autoOpen = null;
+        _suppressSessionSelection = true;
+        try
         {
-            var item = new ListBoxItem
+            SessionsList.Items.Clear();
+            if (arr.ValueKind != JsonValueKind.Array) return;
+            foreach (var s in arr.EnumerateArray())
             {
-                Tag = S(s, "id"),
-                Content = new StackPanel
+                var item = new ListBoxItem
                 {
-                    Spacing = 2,
-                    Children =
+                    Tag = S(s, "id"),
+                    Content = new StackPanel
                     {
-                        new TextBlock { Text = S(s, "title", "Без названия"), FontSize = 12, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis },
-                        new TextBlock { Text = Shorten(S(s, "updated_at", "").Replace("T", " "), 19), FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
+                        Spacing = 2,
+                        Children =
+                        {
+                            new TextBlock { Text = S(s, "title", "Без названия"), FontSize = 12, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis },
+                            new TextBlock { Text = Shorten(S(s, "updated_at", "").Replace("T", " "), 19), FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
+                        }
                     }
-                }
-            };
-            SessionsList.Items.Add(item);
+                };
+                SessionsList.Items.Add(item);
+            }
+
+            // Never hijack a fresh chat. The old code auto-selected the first
+            // session whenever _sessionId was null, so any refresh (or a task
+            // finishing in the background) reopened the previous conversation
+            // and made every "new chat" continue the same session.
+            ListBoxItem? target = null;
+            if (_draftChat)
+            {
+                SessionsList.SelectedItem = null;
+            }
+            else if (_sessionId != null)
+            {
+                target = SessionsList.Items.OfType<ListBoxItem>().FirstOrDefault(i => i.Tag is string id && id == _sessionId);
+            }
+            else if (!_sessionsLoadedOnce)
+            {
+                target = SessionsList.Items.OfType<ListBoxItem>().FirstOrDefault();
+                if (target?.Tag is string firstId) autoOpen = firstId;
+            }
+            if (target != null) SessionsList.SelectedItem = target;
+            _sessionsLoadedOnce = true;
         }
-        if (SessionsList.Items.Count > 0 && _sessionId == null)
-            SessionsList.SelectedIndex = 0;
+        finally
+        {
+            _suppressSessionSelection = false;
+        }
+        if (autoOpen != null)
+            await OpenSessionAsync(autoOpen);
     }
 
     private async void OnSessionSelected(object? sender, SelectionChangedEventArgs e)
     {
+        if (_suppressSessionSelection) return;
         if (SessionsList.SelectedItem is not ListBoxItem item || item.Tag is not string id) return;
         if (_streaming) return;
         await OpenSessionAsync(id);
@@ -355,7 +403,14 @@ public partial class MainWindow : Window
     private async Task OpenSessionAsync(string id)
     {
         if (_api == null) return;
+        _draftChat = false;
         _sessionId = id;
+        // Detach from the task of the conversation we are leaving so its late
+        // events cannot repaint the task panel of the newly opened session.
+        _taskId = null;
+        _streaming = false;
+        SendButton.IsEnabled = true;
+        StopButton.IsEnabled = false;
         var detail = await _api.GetAsync($"/api/sessions/{id}");
         if (detail.TryGetProperty("session", out var session))
         {
@@ -368,6 +423,14 @@ public partial class MainWindow : Window
         _transcript.Clear();
         _assistantText = null;
         _assistantBubble = null;
+        ResetConversationMetrics();
+        TaskGoalText.Text = "Нет активной задачи";
+        SetTaskStatus("IDLE");
+        PlanList.Children.Clear();
+        ToolLog.Children.Clear();
+        _toolCards.Clear();
+        ApprovalPanel.IsVisible = false;
+        _approvalId = null;
         if (detail.TryGetProperty("messages", out var messages) && messages.ValueKind == JsonValueKind.Array)
         {
             foreach (var m in messages.EnumerateArray())
@@ -405,7 +468,11 @@ public partial class MainWindow : Window
             if (_sessionId == null)
             {
                 var created = await _api.PostAsync("/api/sessions", new { title = text.Length > 60 ? text[..60] : text, agent_id = SelectedAgentId() });
-                _sessionId = S(created, "id");
+                var newId = S(created, "id");
+                if (string.IsNullOrWhiteSpace(newId))
+                    throw new InvalidOperationException("runtime не вернул идентификатор сессии");
+                _sessionId = newId;
+                _draftChat = false;
                 ChatTitle.Text = text.Length > 60 ? text[..60] : text;
                 await LoadSessionsAsync();
             }
@@ -447,13 +514,41 @@ public partial class MainWindow : Window
         return "orchestrator";
     }
 
-    private void OnNewChatClick(object? sender, RoutedEventArgs e)
+    private async void OnNewChatClick(object? sender, RoutedEventArgs e) => await StartNewChatAsync();
+
+    private async Task StartNewChatAsync()
     {
+        // A running task belongs to the conversation the user is leaving. Stop it
+        // first, otherwise its deltas and its completion event would leak into
+        // the fresh chat and re-open the previous session.
+        if (_streaming && _taskId != null && _api != null)
+        {
+            try
+            {
+                await _api.PostAsync($"/api/tasks/{_taskId}/cancel", new { });
+                DebugLog.Write("INFO", $"New chat: cancelled running task {_taskId}");
+            }
+            catch (Exception ex)
+            {
+                DebugLog.Write("ERROR", "New chat: cancel failed", ex);
+            }
+        }
+
+        _streaming = false;
         _sessionId = null;
         _taskId = null;
-        MessagesPanel.Children.Clear();
+        _draftChat = true;
+        _approvalId = null;
+        _transcript.Clear();
+        _assistantRaw = "";
         _assistantText = null;
         _assistantBubble = null;
+
+        _suppressSessionSelection = true;
+        try { SessionsList.SelectedItem = null; }
+        finally { _suppressSessionSelection = false; }
+
+        MessagesPanel.Children.Clear();
         ChatTitle.Text = "Новый диалог";
         ChatSubtitle.Text = "Агентный runtime · планирование · инструменты · проверка";
         PlanList.Children.Clear();
@@ -462,8 +557,40 @@ public partial class MainWindow : Window
         TaskGoalText.Text = "Нет активной задачи";
         SetTaskStatus("IDLE");
         ApprovalPanel.IsVisible = false;
+        SendButton.IsEnabled = true;
+        StopButton.IsEnabled = false;
+        PauseButton.IsEnabled = false;
+        ResumeButton.IsEnabled = false;
+        ResetConversationMetrics();
+        UpdateWorkspaceHint();
+        SetStatus("Новый чат. Контекст пуст.");
         InputBox.Focus();
         ShowChat();
+    }
+
+    /// <summary>
+    /// Clear per-conversation telemetry so a new chat never shows the previous
+    /// session's context usage, TTFT or token counters.
+    /// </summary>
+    private void ResetConversationMetrics()
+    {
+        ContextBar.Value = 0;
+        if (_contextBudget > 0)
+        {
+            ContextText.Text = $"0 / {_contextBudget:N0}";
+            ContextRemainingText.Text = $"осталось {_contextBudget:N0} (100%)";
+        }
+        else
+        {
+            ContextText.Text = "0 / —";
+            ContextRemainingText.Text = "контекст пуст";
+        }
+        ContextDetail.Text = "system — · history — · tools —";
+        MetricTtft.Text = "—";
+        MetricPromptTps.Text = "—";
+        MetricGenTps.Text = "—";
+        MetricInput.Text = "—";
+        MetricOutput.Text = "—";
     }
 
     private void StartAssistantBubble()
@@ -763,6 +890,7 @@ public partial class MainWindow : Window
 
         var total = totalEl.GetInt64();
         var budget = Math.Max(1, budgetEl.GetInt64());
+        _contextBudget = budget;
         var left = Math.Max(0, budget - total);
         var usedPct = Math.Clamp(total * 100.0 / budget, 0, 100);
         var leftPct = Math.Clamp(left * 100.0 / budget, 0, 100);
