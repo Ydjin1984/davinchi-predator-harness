@@ -38,7 +38,7 @@
   <Grid RowDefinitions="58,*,30">
     <!-- top bar -->
     <Border Grid.Row="0" Background="#0E1116" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1">
-      <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto" Margin="18,0">
+      <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto" Margin="18,0">
         <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
           <Border Width="28" Height="28" CornerRadius="7" Background="{DynamicResource Accent}">
             <TextBlock Text="D" FontWeight="Bold" FontSize="16" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
@@ -59,7 +59,8 @@
         </StackPanel>
         <Button Grid.Column="2" x:Name="LangButton" Content="EN" Classes="ghost" Click="OnLanguageClick" ToolTip.Tip="Переключить язык интерфейса" />
         <Button Grid.Column="3" x:Name="RefreshButton" Content="Обновить" Classes="ghost" Click="OnRefreshClick" />
-        <Button Grid.Column="4" x:Name="NewChatTopButton" Content="+ Новый чат" Classes="accent" Click="OnNewChatClick" />
+        <Button Grid.Column="4" x:Name="DebugButton" Content="Debug" Classes="ghost" Click="OnDebugClick" ToolTip.Tip="Открыть журнал, включить подробное логирование" />
+        <Button Grid.Column="5" x:Name="NewChatTopButton" Content="+ Новый чат" Classes="accent" Click="OnNewChatClick" />
       </Grid>
     </Border>
 

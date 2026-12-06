@@ -37,6 +37,7 @@ public sealed class BackendManager
     public async Task<bool> EnsureAsync(CancellationToken ct = default)
     {
         ConfigPath = DefaultConfigPath();
+        DebugLog.Write("INFO", $"Backend ensure: config={ConfigPath}");
         if (!File.Exists(ConfigPath))
         {
             var alt = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "davinchi", "DaVinchiDictator", "config.json");
@@ -57,6 +58,7 @@ public sealed class BackendManager
                 return true;
         }
         LastError = "Runtime did not become healthy. Check logs.";
+        DebugLog.Write("ERROR", LastError);
         return false;
     }
 
@@ -101,6 +103,7 @@ public sealed class BackendManager
         if (exe == null)
         {
             LastError = "davinci.exe not found. Build the Rust runtime first (cargo build --release).";
+            DebugLog.Write("ERROR", LastError);
             return Task.FromResult(false);
         }
         try
@@ -117,10 +120,11 @@ public sealed class BackendManager
             };
             _process = Process.Start(psi);
             StartedByUs = _process != null;
+            DebugLog.Write("INFO", $"Backend started: pid={_process?.Id} exe={exe}");
             if (_process != null)
             {
-                _process.OutputDataReceived += (_, e) => { if (e.Data != null) Debug.WriteLine("[davinci] " + e.Data); };
-                _process.ErrorDataReceived += (_, e) => { if (e.Data != null) Debug.WriteLine("[davinci!] " + e.Data); };
+                _process.OutputDataReceived += (_, e) => { if (e.Data != null) DebugLog.Write("BACKEND", e.Data); };
+                _process.ErrorDataReceived += (_, e) => { if (e.Data != null) DebugLog.Write("BACKEND!", e.Data); };
                 _process.BeginOutputReadLine();
                 _process.BeginErrorReadLine();
             }
@@ -129,6 +133,7 @@ public sealed class BackendManager
         catch (Exception e)
         {
             LastError = e.Message;
+            DebugLog.Write("ERROR", "Backend start failed", e);
             return Task.FromResult(false);
         }
     }
@@ -155,7 +160,12 @@ public sealed class BackendManager
     {
         if (StartedByUs && _process is { HasExited: false })
         {
-            try { _process.Kill(true); } catch { }
+            try
+            {
+                _process.Kill(true);
+                DebugLog.Write("INFO", "Backend stopped by GUI");
+            }
+            catch (Exception e) { DebugLog.Write("WARN", "Backend stop failed", e); }
         }
     }
 }

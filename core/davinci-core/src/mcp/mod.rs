@@ -182,6 +182,13 @@ impl McpManager {
         self.events.publish("mcp.connected", None, None, json!({
             "server": cfg.id, "tools": self.tools_for_server(&cfg.id).len(), "protocol": init.get("protocolVersion")
         }));
+        tracing::info!(
+            target: "mcp",
+            server = %cfg.id,
+            transport = %cfg.transport,
+            tools = self.tools_for_server(&cfg.id).len(),
+            "MCP connected"
+        );
         Ok(())
     }
 
@@ -339,6 +346,14 @@ impl McpManager {
             "server": server_id, "tool": tool, "latency_ms": started.elapsed().as_millis() as u64,
             "is_error": resp.get("isError").and_then(|v| v.as_bool()).unwrap_or(false)
         }));
+        tracing::debug!(
+            target: "mcp",
+            server = %server_id,
+            tool = %tool,
+            latency_ms = started.elapsed().as_millis() as u64,
+            is_error = resp.get("isError").and_then(|v| v.as_bool()).unwrap_or(false),
+            "MCP tool call"
+        );
         Ok(resp)
     }
 

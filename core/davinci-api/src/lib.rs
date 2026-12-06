@@ -10,6 +10,7 @@ use axum::{Json, Router};
 use davinci_core::agent_runtime::Runtime;
 use davinci_core::config::AppConfig;
 use davinci_core::error::HarnessError;
+use davinci_core::logging;
 use davinci_core::mcp::McpServerConfig;
 use davinci_core::model::*;
 use davinci_core::orchestrator::Orchestrator;
@@ -84,6 +85,8 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
     let app = Router::new()
         .route("/", get(root))
         .route("/api/health", get(health))
+        .route("/api/debug", get(debug_status).post(set_debug))
+        .route("/api/logs", get(log_tail))
         .route("/api/state", get(state_view))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/config/general", put(put_general_config))
@@ -131,6 +134,7 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
         .route("/api/voice/stop", post(voice_stop))
         .route("/api/voice/transcribe", post(voice_transcribe))
         .route("/api/voice/speak", post(voice_speak))
+        .layer(middleware::from_fn(request_log))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state);
 
@@ -162,6 +166,64 @@ async fn auth(State(state): State<AppState>, req: Request, next: Next) -> Result
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
+}
+
+async fn request_log(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let started = Instant::now();
+    let response = next.run(req).await;
+    tracing::info!(
+        target: "api.request",
+        method = %method,
+        path = %path,
+        status = response.status().as_u16(),
+        latency_ms = started.elapsed().as_millis() as u64,
+        "http request"
+    );
+    response
+}
+
+async fn debug_status() -> Json<Value> {
+    Json(logging::status())
+}
+
+#[derive(Deserialize)]
+struct DebugBody {
+    enabled: bool,
+}
+
+async fn set_debug(
+    State(state): State<AppState>,
+    Json(body): Json<DebugBody>,
+) -> Result<Json<Value>, ApiError> {
+    if !logging::set_debug(body.enabled) {
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "logging is not initialized".into(),
+        ));
+    }
+    state.runtime.store.audit(
+        "user",
+        "debug.toggle",
+        json!({"enabled": body.enabled}),
+        "ok",
+    )?;
+    tracing::info!(target: "api.debug", enabled = body.enabled, "debug mode changed");
+    Ok(Json(json!({"ok": true, "debug": logging::status()})))
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    lines: Option<usize>,
+}
+
+async fn log_tail(Query(q): Query<LogQuery>) -> Json<Value> {
+    let (file, lines) = logging::tail(q.lines.unwrap_or(500));
+    Json(json!({
+        "file": file.map(|p| p.to_string_lossy().to_string()),
+        "lines": lines,
+    }))
 }
 
 async fn root() -> Json<Value> {

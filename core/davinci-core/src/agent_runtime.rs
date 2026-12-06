@@ -192,6 +192,13 @@ impl Runtime {
         self.emit("task.created", Some(task.id.clone()), Some(session.id.clone()), json!({
             "goal": goal, "agent_id": agent.id, "parent_id": task.parent_id
         }));
+        tracing::info!(
+            target: "agent",
+            task_id = %task.id,
+            agent = %agent.id,
+            goal = %truncate_text(goal, 200),
+            "task created"
+        );
         Ok(task)
     }
 
@@ -309,6 +316,15 @@ impl Runtime {
             self.store.save_task(task)?;
             self.emit("task.iteration", Some(task.id.clone()), Some(task.session_id.clone()), json!({"iteration": task.iteration}));
 
+            tracing::debug!(
+                target: "agent",
+                task_id = %task.id,
+                iteration = task.iteration,
+                agent = %agent.id,
+                provider = %agent.provider_id,
+                model = %agent.model,
+                "iteration start"
+            );
             let provider = self.providers.get(&agent.provider_id).await?;
             let request = self.build_request(task, &agent, provider.as_ref()).await?;
             let turn = self.stream_turn(task, &agent, provider, request, control, true).await?;
@@ -522,6 +538,19 @@ impl Runtime {
             "total_output": task.output_tokens, "ttft_ms": ttft, "latency_ms": latency,
             "tokens_per_sec": if latency > 0 { (usage_out as f64) / (latency as f64 / 1000.0) } else { 0.0 }
         }));
+        tracing::debug!(
+            target: "llm",
+            task_id = %task.id,
+            provider = %provider_id,
+            model = %agent.model,
+            text_chars = text.chars().count(),
+            tool_calls = calls.len(),
+            input_tokens = usage_in,
+            output_tokens = usage_out,
+            ttft_ms = ttft.unwrap_or(0),
+            latency_ms = latency,
+            "model turn finished"
+        );
 
         let mut tool_calls = Vec::new();
         for (index, (id, name, args)) in calls {
@@ -649,6 +678,15 @@ impl Runtime {
         };
         let def = tool.def();
         let check = self.permissions.check(&call.name, def.permission, &call.arguments).await?;
+        tracing::debug!(
+            target: "tool",
+            task_id = %task.id,
+            tool = %call.name,
+            decision = ?check.decision,
+            reason = %check.reason,
+            args = %crate::logging::safe_json(&call.arguments),
+            "permission decision"
+        );
         match check.decision {
             Decision::Deny => {
                 self.store.audit("agent", &format!("tool.{}", call.name), call.arguments.clone(), "denied")?;
@@ -667,6 +705,14 @@ impl Runtime {
                     remember: false,
                 };
                 self.store.create_approval(&approval)?;
+                tracing::info!(
+                    target: "approval",
+                    approval_id = %approval.id,
+                    task_id = %task.id,
+                    tool = %call.name,
+                    args = %crate::logging::safe_json(&call.arguments),
+                    "approval requested"
+                );
                 task.status = TaskStatus::WaitingApproval;
                 task.approval_id = Some(approval.id.clone());
                 task.updated_at = now();
@@ -846,6 +892,13 @@ impl Runtime {
             "result": truncate_text(text, 12000), "input_tokens": task.input_tokens, "output_tokens": task.output_tokens
         }));
         self.store.audit("runtime", "task.completed", json!({"task_id": task.id}), "ok")?;
+        tracing::info!(
+            target: "agent",
+            task_id = %task.id,
+            input_tokens = task.input_tokens,
+            output_tokens = task.output_tokens,
+            "task completed"
+        );
         for c in extract_candidates(text, "task") {
             let _ = self.memory.save(&c.kind, &c.text, &c.source, TrustLevel::Candidate);
         }
@@ -858,6 +911,7 @@ impl Runtime {
         task.updated_at = now();
         self.store.save_task(task)?;
         self.emit("task.blocked", Some(task.id.clone()), Some(task.session_id.clone()), json!({"reason": reason}));
+        tracing::warn!(target: "agent", task_id = %task.id, reason = %reason, "task blocked");
         Ok(())
     }
 
@@ -932,6 +986,14 @@ impl Runtime {
         let call = ToolCall { id: format!("approved_{}", approval.id), name: approval.tool.clone(), arguments: approval.arguments.clone() };
         self.spawn_task(task.clone(), Some(PendingTool { call, approved }))?;
         self.emit("approval.resolved", Some(task.id.clone()), Some(task.session_id.clone()), json!({"approval_id": approval_id, "approved": approved }));
+        tracing::info!(
+            target: "approval",
+            approval_id = %approval_id,
+            task_id = %task.id,
+            approved = approved,
+            remember = remember,
+            "approval resolved"
+        );
         Ok(task)
     }
 

@@ -86,6 +86,20 @@ TaskList.SelectedIndex
 
 Файлы: `core/davinci-core/src/config.rs:49`, `core/davinci-core/src/permissions.rs:100`, `core/davinci-api/src/lib.rs:267`, `MainWindow.axaml.cs:1309`.
 
+### 2.4 Debug-режим и журналы
+
+Добавлена кнопка **Debug** в шапке. Она открывает окно с живым журналом и переключателем «Подробный режим».
+
+- Backend пишет daily-файл `data/logs/davinci.log.YYYY-MM-DD` и stdout через `tracing-appender`; уровень можно переключить на `debug` без перезапуска через `POST /api/debug`.
+- `GET /api/logs?lines=500` отдаёт ограниченный хвост файла (последние 512 КиБ), не загружая весь журнал.
+- GUI пишет `ui.log` (API-запросы, SSE-события, открытие разделов, approvals, ошибки). В debug-режиме дополнительно логируются payload событий.
+- Секреты маскируются в `DebugLog`: заголовки Authorization, `x-davinci-token`, `api_key`, `password`, `secret`, Bearer- и `sk-`-строки.
+- В окне есть «Обновить», «Копировать», «Открыть папку логов», «Очистить UI-лог».
+
+Проверка: debug включается/выключается из окна, backend переходит в `level=debug`; в журнале появляются `api.request`, `agent`, `llm`, `mcp` записи; после выключения — снова `info`.
+
+Файлы: `core/davinci-core/src/logging.rs`, `core/davinci-api/src/lib.rs`, `desktop/DaVinchi.Desktop/DebugWindow.cs`, `Services/DebugLog.cs`, `Services/ApiClient.cs`, `Services/BackendManager.cs`.
+
 ## 3. Вертикальный разрез
 
 ### 3.1 Storage
@@ -261,7 +275,7 @@ TaskList.SelectedIndex
 
 ### 4.8 Тесты и качество
 
-- 24 теста (17 unit + 7 integration) проходят, но integration использует mock-провайдера, который не проверяет корректность tool_call_id и не воспроизводит реальные ошибки OpenAI/Anthropic.
+- 25 тестов (18 unit + 7 integration) проходят, но integration использует mock-провайдера, который не проверяет корректность tool_call_id и не воспроизводит реальные ошибки OpenAI/Anthropic.
 - Нет тестов на: API auth/маршруты, GUI, scheduler, symlink/junction, redirect allowlist, recovery, multi-tool approval, CLI cancel/resume.
 - `cancel_stops_task` допускает `Completed` — тест может пройти, даже если отмена не сработала.
 - `cargo clippy` — 19 предупреждений в core + 1 в api; `cargo fmt --check` не чистый; CI/rustfmt/clippy конфигурации нет.
@@ -298,7 +312,7 @@ TaskList.SelectedIndex
 | REV-25 | P2 | Scheduler | `scheduler.rs:100` | Дубли при зависании start_task; DST отключает daily | открыто |
 | REV-26 | P2 | GUI | `MainWindow.axaml.cs:930` | MCP-команда делится по пробелам; пути с пробелами ломаются | открыто |
 | REV-27 | P2 | Secrets | `secrets.rs:42` | Маска короткого секрета раскрывает 8 из 9 символов | открыто |
-| REV-28 | P2 | Tests/CI | `Cargo.toml`, `desktop` | Нет CI, fmt/clippy gates; 24 теста без negative/API/GUI/recovery | открыто |
+| REV-28 | P2 | Tests/CI | `Cargo.toml`, `desktop` | Нет CI, fmt/clippy gates; 25 тестов без negative/API/GUI/recovery | открыто |
 | REV-29 | P3 | Docs | `README.md`, `TEST_REPORT.md` | Устаревшие числа/статус installer; документация отстаёт | открыто |
 
 ## 6. План исправлений
@@ -346,7 +360,7 @@ TaskList.SelectedIndex
 - Streaming SSE и единый `StreamEvent` для провайдеров.
 - Approvals и audit как отдельные сущности.
 - MCP STDIO/HTTP/SSE с реальными тестами.
-- 24 автоматических теста и рабочее GUI; сборка воспроизводится.
+- 25 автоматических тестов и рабочее GUI; сборка воспроизводится.
 
 ## 8. Ограничения ревью
 
@@ -367,4 +381,4 @@ dotnet build desktop/DaVinchi.Desktop/DaVinchi.Desktop.csproj -c Release
 & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' installer\DaVinchiDictator.iss
 ```
 
-Фактический прогон на этой машине: 24 теста passed; `dotnet build` — 0 errors, 8 obsolete warnings; release-сборка и установщик собраны; GUI прошёл 20 быстрых переключений без зависания.
+Фактический прогон на этой машине: 25 тестов passed; `dotnet build` — 0 errors, 8 obsolete warnings; release-сборка и установщик собраны; GUI прошёл 20 быстрых переключений без зависания.

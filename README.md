@@ -32,6 +32,7 @@ flowchart LR
 | Безопасность | allowlist путей, approvals, DPAPI, loopback-only API, audit, опциональное авто-подтверждение |
 | Голос | WASAPI capture, VAD, whisper.cpp, RU/EN, PTT Ctrl+Alt+Space |
 | GUI | 11 разделов, Markdown, таблицы, код, метрики, tray |
+| Диагностика | кнопка Debug, live-журнал, файловые логи, переключение debug/trace |
 | API | Axum + SSE, токен, CLI |
 
 ## Быстрый старт
@@ -52,19 +53,24 @@ GUI сам поднимет runtime. Конфигурация: `%LOCALAPPDATA%\d
 
 По умолчанию: `http://127.0.0.1:8091/v1`, модель `Kibborg_Flash_v5.7`, окно 262144. Порт 8083 — keyed proxy (401 без ключа), 8091 — локальный ingress. Сервер Kibborg не изменяется.
 
+## Диагностика
+
+Кнопка **Debug** в шапке открывает живой журнал backend и UI. Там же включается подробный режим: backend переходит на `debug`, UI пишет payload событий. Логи лежат в `%LOCALAPPDATA%\davinchi\DaVinchiDictator\data\logs` (`davinci.log.*` и `ui.log`); секреты маскируются. Подробнее — [docs/CODE_REVIEW.md](docs/CODE_REVIEW.md).
+
 ## Проверки
 
 ```powershell
 cargo test -p davinci-core
 ```
 
-17 unit + 7 integration тестов. Реальный чат с Kibborg, русский Whisper и GUI проверены вручную. См. [docs/TEST_REPORT.md](docs/TEST_REPORT.md) и [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+18 unit + 7 integration тестов. Реальный чат с Kibborg, русский Whisper и GUI проверены вручную. См. [docs/TEST_REPORT.md](docs/TEST_REPORT.md) и [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Статус
 
 - [x] Core runtime, streaming, tools, memory, MCP, approvals
 - [x] GUI, tray, PTT, мониторинг
 - [x] Глобальное авто-подтверждение (нон-стоп) с жёсткими deny-правилами
+- [x] Debug-кнопка, live-журнал и файловые логи backend/UI
 - [x] Локальный Kibborg, русский STT
 - [ ] Release installer + подпись
 - [ ] Полная RU/EN-локализация всех строк

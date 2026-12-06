@@ -10,6 +10,7 @@ pub mod context;
 pub mod error;
 pub mod events;
 pub mod llm;
+pub mod logging;
 pub mod mcp;
 pub mod memory;
 pub mod model;

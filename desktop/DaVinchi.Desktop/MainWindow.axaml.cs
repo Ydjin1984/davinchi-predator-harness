@@ -44,6 +44,7 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _sectionCts;
     private int _sectionLoadVersion;
     private bool _suppressAutoApproveToggle;
+    private DebugWindow? _debugWindow;
 
     private static readonly JsonSerializerOptions DisplayJson = new()
     {
@@ -53,6 +54,11 @@ public partial class MainWindow : Window
 
     public MainWindow()
     {
+        var logDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "davinchi", "DaVinchiDictator", "data", "logs");
+        DebugLog.Init(logDir);
+        DebugLog.Write("INFO", "MainWindow constructing");
         InitializeComponent();
         AutoApproveCheck.IsCheckedChanged += OnAutoApproveChanged;
         Loaded += OnLoaded;
@@ -160,10 +166,12 @@ public partial class MainWindow : Window
 
     private async void OnLoaded(object? sender, RoutedEventArgs e)
     {
+        DebugLog.Write("INFO", "OnLoaded: starting runtime");
         SetStatus("Запуск runtime…");
         var ok = await _backend.EnsureAsync(_cts.Token);
         if (!ok)
         {
+            DebugLog.Write("ERROR", "Runtime start failed: " + _backend.LastError);
             SetStatus(_backend.LastError);
             ConnectionText.Text = "runtime недоступен";
             HealthDot.Fill = Brush.Parse("#E11D2E");
@@ -186,9 +194,11 @@ public partial class MainWindow : Window
             await LoadLogAsync();
             _ = StreamEventsAsync();
             SetStatus("Готово. Опишите задачу агенту.");
+            DebugLog.Write("INFO", $"GUI ready: api={_backend.BaseUrl} workspace={_backend.Workspace}");
         }
         catch (Exception ex)
         {
+            DebugLog.Write("ERROR", "GUI initialization failed", ex);
             SetStatus("Ошибка инициализации: " + ex.Message);
         }
     }
@@ -217,6 +227,8 @@ public partial class MainWindow : Window
         var taskId = envelope.ValueKind == JsonValueKind.Object && envelope.TryGetProperty("task_id", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
         if (ev.Kind is not ("message.delta" or "task.usage" or "context.usage"))
             AddLogLine($"{DateTime.Now:HH:mm:ss}  {ev.Kind}  {Shorten(data.ToString(), 220)}");
+        if (DebugLog.Verbose)
+            DebugLog.Write("EVENT", $"{ev.Kind} task={taskId ?? "-"} {Shorten(data.ToString(), 1200)}");
         if (taskId != null && _taskId != null && taskId != _taskId) return;
 
         switch (ev.Kind)
@@ -367,6 +379,7 @@ public partial class MainWindow : Window
         var text = InputBox.Text?.Trim();
         if (string.IsNullOrEmpty(text)) return;
         InputBox.Text = "";
+        DebugLog.Write("INFO", $"Send: agent={SelectedAgentId()} chars={text.Length} session={_sessionId ?? "-"}");
         try
         {
             if (_sessionId == null)
@@ -392,6 +405,7 @@ public partial class MainWindow : Window
             if (resp.TryGetProperty("task", out var task))
             {
                 _taskId = S(task, "id");
+                DebugLog.Write("INFO", $"Task started: {_taskId} session={_sessionId}");
                 TaskGoalText.Text = S(task, "goal", text);
                 TopTaskText.Text = "task " + _taskId[..8];
                 UpdateTaskHeader(task);
@@ -400,6 +414,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            DebugLog.Write("ERROR", "Send failed", ex);
             SetStatus("Не удалось отправить: " + ex.Message);
             AddSystemBubble("Ошибка отправки: " + ex.Message);
             FinishStreaming();
@@ -666,6 +681,7 @@ public partial class MainWindow : Window
 
     private void ShowSection(string key)
     {
+        DebugLog.Write("INFO", "Show section: " + key);
         ChatPanel.IsVisible = false;
         SectionPanel.IsVisible = true;
         var index = key switch
@@ -1317,6 +1333,7 @@ public partial class MainWindow : Window
         }
         try
         {
+            DebugLog.Write("INFO", $"Auto-approve requested: {want}");
             var result = await _api.PostAsync("/api/permissions/auto-approve", new { enabled = want });
             var resolved = result.ValueKind == JsonValueKind.Object && result.TryGetProperty("resolved_pending", out var rp) && rp.ValueKind == JsonValueKind.Number
                 ? rp.GetInt64()
@@ -1394,6 +1411,7 @@ public partial class MainWindow : Window
         if (_api == null || _approvalId == null) return;
         try
         {
+            DebugLog.Write("INFO", $"Approval resolve id={_approvalId} approved={approved}");
             await _api.PostAsync($"/api/approvals/{_approvalId}", new { approved, remember = false });
             ApprovalPanel.IsVisible = false;
             _approvalId = null;
@@ -1403,6 +1421,24 @@ public partial class MainWindow : Window
     }
 
     // ---------------- helpers ----------------
+
+    private void OnDebugClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null)
+        {
+            SetStatus("Debug: runtime ещё не подключён");
+            return;
+        }
+        if (_debugWindow is { IsVisible: true })
+        {
+            _debugWindow.Activate();
+            return;
+        }
+        DebugLog.Write("INFO", "Opening Debug window");
+        _debugWindow = new DebugWindow(_api);
+        _debugWindow.Closed += (_, _) => _debugWindow = null;
+        _debugWindow.Show(this);
+    }
 
     private void OnRefreshClick(object? sender, RoutedEventArgs e) => _ = RefreshAllAsync();
     private async Task RefreshAllAsync()

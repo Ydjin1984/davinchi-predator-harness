@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Json;
@@ -39,9 +40,25 @@ public sealed class ApiClient : IDisposable
         return req;
     }
 
+    private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path, object? body, CancellationToken ct)
+    {
+        var started = Stopwatch.StartNew();
+        try
+        {
+            var resp = await _http.SendAsync(Request(method, path, body), ct);
+            DebugLog.Write("INFO", $"{method.Method} {path} -> {(int)resp.StatusCode} ({started.ElapsedMilliseconds} ms)");
+            return resp;
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("ERROR", $"{method.Method} {path} failed after {started.ElapsedMilliseconds} ms", ex);
+            throw;
+        }
+    }
+
     public async Task<JsonElement> GetAsync(string path, CancellationToken ct = default)
     {
-        using var resp = await _http.SendAsync(Request(HttpMethod.Get, path), ct);
+        using var resp = await SendAsync(HttpMethod.Get, path, null, ct);
         var text = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
             throw new ApiException((int)resp.StatusCode, text);
@@ -51,7 +68,7 @@ public sealed class ApiClient : IDisposable
 
     public async Task<JsonElement> PostAsync(string path, object? body = null, CancellationToken ct = default)
     {
-        using var resp = await _http.SendAsync(Request(HttpMethod.Post, path, body), ct);
+        using var resp = await SendAsync(HttpMethod.Post, path, body, ct);
         var text = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
             throw new ApiException((int)resp.StatusCode, text);
@@ -62,7 +79,7 @@ public sealed class ApiClient : IDisposable
 
     public async Task<JsonElement> PutAsync(string path, object? body = null, CancellationToken ct = default)
     {
-        using var resp = await _http.SendAsync(Request(HttpMethod.Put, path, body), ct);
+        using var resp = await SendAsync(HttpMethod.Put, path, body, ct);
         var text = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
             throw new ApiException((int)resp.StatusCode, text);
@@ -73,7 +90,7 @@ public sealed class ApiClient : IDisposable
 
     public async Task DeleteAsync(string path, CancellationToken ct = default)
     {
-        using var resp = await _http.SendAsync(Request(HttpMethod.Delete, path), ct);
+        using var resp = await SendAsync(HttpMethod.Delete, path, null, ct);
         if (!resp.IsSuccessStatusCode)
         {
             var text = await resp.Content.ReadAsStringAsync(ct);
@@ -83,6 +100,7 @@ public sealed class ApiClient : IDisposable
 
     public async IAsyncEnumerable<SseEvent> StreamAsync(string path, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
     {
+        DebugLog.Write("INFO", $"SSE {path} connecting");
         var req = Request(HttpMethod.Get, path);
         req.Headers.Accept.ParseAdd("text/event-stream");
         using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);

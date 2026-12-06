@@ -77,13 +77,18 @@ fn config_path(cli: &Cli) -> PathBuf {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse()?))
-        .with_target(false)
-        .compact()
-        .init();
     let cli = Cli::parse();
     let path = config_path(&cli);
+    // Logging is configured before any command runs, but ConfigPath must not
+    // create a config file as a side effect.
+    let log_cfg = match &cli.command {
+        Command::ConfigPath => AppConfig::default(),
+        _ => AppConfig::load_or_default(&path).unwrap_or_else(|e| {
+            eprintln!("cannot load config for logging: {e}");
+            AppConfig::default()
+        }),
+    };
+    let _ = davinci_core::logging::init(&log_cfg);
     match cli.command {
         Command::Serve => davinci_api::serve(path).await,
         Command::ConfigPath => {
