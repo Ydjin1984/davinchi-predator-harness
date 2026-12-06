@@ -532,11 +532,16 @@ impl Runtime {
         task.updated_at = now();
         self.store.save_task(task)?;
         let latency = started.elapsed().as_millis() as u64;
+        let ttft_ms = ttft.unwrap_or(0);
+        let decode_ms = latency.saturating_sub(ttft_ms);
+        let prompt_tps = if ttft_ms > 0 { usage_in as f64 * 1000.0 / ttft_ms as f64 } else { 0.0 };
+        let generation_tps = if decode_ms > 0 { usage_out as f64 * 1000.0 / decode_ms as f64 } else { 0.0 };
         self.store.log_usage(&provider_id, &agent.model, usage_in, usage_out, latency, ttft, Some(&task.id))?;
         self.emit("task.usage", Some(task.id.clone()), Some(task.session_id.clone()), json!({
             "input_tokens": usage_in, "output_tokens": usage_out, "total_input": task.input_tokens,
-            "total_output": task.output_tokens, "ttft_ms": ttft, "latency_ms": latency,
-            "tokens_per_sec": if latency > 0 { (usage_out as f64) / (latency as f64 / 1000.0) } else { 0.0 }
+            "total_output": task.output_tokens, "ttft_ms": ttft_ms, "latency_ms": latency,
+            "decode_ms": decode_ms, "prompt_tps": prompt_tps, "generation_tps": generation_tps,
+            "tokens_per_sec": generation_tps
         }));
         tracing::debug!(
             target: "llm",

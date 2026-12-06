@@ -49,6 +49,7 @@ flowchart LR
 
 - Глобальное авто-подтверждение (`permissions.auto_approve_tools`), API `POST /api/permissions/auto-approve`, чекбокс с подтверждающим диалогом; жёсткие deny-правила сохраняются.
 - Debug-кнопка и окно с live-журналом, файловые логи backend/UI, `GET /api/logs`, `POST /api/debug`; redaction секретов.
+- Метрики контекста: использовано/осталось, разбивка system/history/tools; TTFT, prompt tok/s, generation tok/s, отправлено/получено за ход и всего.
 
 ### Known limitations
 

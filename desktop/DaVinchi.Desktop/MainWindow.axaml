@@ -335,21 +335,39 @@
           <StackPanel Grid.Row="1" Spacing="7" Margin="0,12,0,0">
             <Grid ColumnDefinitions="Auto,*,Auto">
               <TextBlock Text="Контекст" Classes="label" />
-              <TextBlock Grid.Column="2" x:Name="ContextText" Text="—" Classes="muted" FontSize="10" />
+              <TextBlock Grid.Column="1" x:Name="ContextText" Text="—" Classes="muted" FontSize="10" HorizontalAlignment="Right" />
+              <TextBlock Grid.Column="2" x:Name="ContextRemainingText" Text="" Classes="muted" FontSize="10" Margin="8,0,0,0" />
             </Grid>
             <ProgressBar x:Name="ContextBar" Minimum="0" Maximum="100" Value="0" />
+            <Grid ColumnDefinitions="*,Auto" Margin="0,2,0,0">
+              <TextBlock x:Name="ContextDetail" Text="" Classes="muted" FontSize="9" TextWrapping="Wrap" />
+            </Grid>
             <Grid ColumnDefinitions="*,*,*" Margin="0,4,0,0">
               <StackPanel>
-                <TextBlock Text="TTFT" Classes="label" />
+                <TextBlock Text="TTFT / PREFILL" Classes="label" />
                 <TextBlock x:Name="MetricTtft" Text="—" FontSize="12" />
               </StackPanel>
               <StackPanel Grid.Column="1">
-                <TextBlock Text="TOKENS/S" Classes="label" />
-                <TextBlock x:Name="MetricTps" Text="—" FontSize="12" />
+                <TextBlock Text="PROMPT TOK/S" Classes="label" />
+                <TextBlock x:Name="MetricPromptTps" Text="—" FontSize="12" />
               </StackPanel>
               <StackPanel Grid.Column="2">
-                <TextBlock Text="IN / OUT" Classes="label" />
-                <TextBlock x:Name="MetricTokens" Text="—" FontSize="12" />
+                <TextBlock Text="GEN TOK/S" Classes="label" />
+                <TextBlock x:Name="MetricGenTps" Text="—" FontSize="12" />
+              </StackPanel>
+            </Grid>
+            <Grid ColumnDefinitions="*,*,*" Margin="0,6,0,0">
+              <StackPanel>
+                <TextBlock Text="ОТПРАВЛЕНО" Classes="label" />
+                <TextBlock x:Name="MetricInput" Text="—" FontSize="12" />
+              </StackPanel>
+              <StackPanel Grid.Column="1">
+                <TextBlock Text="ПОЛУЧЕНО" Classes="label" />
+                <TextBlock x:Name="MetricOutput" Text="—" FontSize="12" />
+              </StackPanel>
+              <StackPanel Grid.Column="2">
+                <TextBlock Text="ВСЕГО IN / OUT" Classes="label" />
+                <TextBlock x:Name="MetricTotals" Text="—" FontSize="12" />
               </StackPanel>
             </Grid>
           </StackPanel>

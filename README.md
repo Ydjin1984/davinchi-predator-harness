@@ -33,6 +33,7 @@ flowchart LR
 | Голос | WASAPI capture, VAD, whisper.cpp, RU/EN, PTT Ctrl+Alt+Space |
 | GUI | 11 разделов, Markdown, таблицы, код, метрики, tray |
 | Диагностика | кнопка Debug, live-журнал, файловые логи, переключение debug/trace |
+| Метрики | контекст used/left, prompt/generation tok/s, TTFT, отправлено/получено |
 | API | Axum + SSE, токен, CLI |
 
 ## Быстрый старт

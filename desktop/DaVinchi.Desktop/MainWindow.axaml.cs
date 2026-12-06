@@ -597,7 +597,7 @@ public partial class MainWindow : Window
         if (!string.IsNullOrEmpty(status)) SetTaskStatus(status);
         if (task.TryGetProperty("plan", out var plan)) RenderPlan(plan);
         if (task.TryGetProperty("input_tokens", out var it) && task.TryGetProperty("output_tokens", out var ot))
-            MetricTokens.Text = $"{it.GetInt64()} / {ot.GetInt64()}";
+            MetricTotals.Text = $"{it.GetInt64()} / {ot.GetInt64()}";
     }
 
     private void RenderPlan(JsonElement plan)
@@ -634,24 +634,52 @@ public partial class MainWindow : Window
 
     private void UpdateUsage(JsonElement data)
     {
-        if (data.TryGetProperty("ttft_ms", out var ttft) && ttft.ValueKind == JsonValueKind.Number)
-            MetricTtft.Text = ttft.GetInt64() + " ms";
-        if (data.TryGetProperty("tokens_per_sec", out var tps) && tps.ValueKind == JsonValueKind.Number)
-            MetricTps.Text = tps.GetDouble().ToString("0.0");
+        var ttftMs = Num(data, "ttft_ms");
+        var latencyMs = Num(data, "latency_ms");
+        var input = Num(data, "input_tokens");
+        var output = Num(data, "output_tokens");
+        var promptTps = Num(data, "prompt_tps");
+        var genTps = Num(data, "generation_tps");
+        if (genTps <= 0) genTps = Num(data, "tokens_per_sec");
+        if (promptTps <= 0 && input > 0 && ttftMs > 0) promptTps = input * 1000.0 / ttftMs;
+        if (genTps <= 0 && output > 0 && latencyMs > ttftMs)
+            genTps = output * 1000.0 / Math.Max(1, latencyMs - ttftMs);
+
+        if (ttftMs > 0) MetricTtft.Text = $"{ttftMs:0} ms";
+        if (promptTps > 0) MetricPromptTps.Text = $"{promptTps:0.0}";
+        if (genTps > 0) MetricGenTps.Text = $"{genTps:0.0}";
+        if (data.TryGetProperty("input_tokens", out var inputEl) && inputEl.ValueKind == JsonValueKind.Number)
+            MetricInput.Text = $"{inputEl.GetInt64():N0}";
+        if (data.TryGetProperty("output_tokens", out var outputEl) && outputEl.ValueKind == JsonValueKind.Number)
+            MetricOutput.Text = $"{outputEl.GetInt64():N0}";
         if (data.TryGetProperty("total_input", out var ti) && data.TryGetProperty("total_output", out var to))
-            MetricTokens.Text = $"{ti.GetInt64()} / {to.GetInt64()}";
+            MetricTotals.Text = $"{ti.GetInt64():N0} / {to.GetInt64():N0}";
     }
 
     private void UpdateContext(JsonElement report)
     {
-        if (report.TryGetProperty("used_ratio", out var ratio) && ratio.ValueKind == JsonValueKind.Number)
-        {
-            var pct = Math.Clamp(ratio.GetDouble() * 100.0, 0, 100);
-            ContextBar.Value = pct;
-            ContextText.Text = $"{pct:0}%";
-        }
-        if (report.TryGetProperty("total_tokens", out var total) && report.TryGetProperty("budget", out var budget))
-            ContextText.Text = $"{total.GetInt64():N0} / {budget.GetInt64():N0}";
+        if (!report.TryGetProperty("total_tokens", out var totalEl)
+            || !report.TryGetProperty("budget", out var budgetEl)
+            || totalEl.ValueKind != JsonValueKind.Number
+            || budgetEl.ValueKind != JsonValueKind.Number)
+            return;
+
+        var total = totalEl.GetInt64();
+        var budget = Math.Max(1, budgetEl.GetInt64());
+        var left = Math.Max(0, budget - total);
+        var usedPct = Math.Clamp(total * 100.0 / budget, 0, 100);
+        var leftPct = Math.Clamp(left * 100.0 / budget, 0, 100);
+        ContextBar.Value = usedPct;
+        ContextText.Text = $"{total:N0} / {budget:N0}";
+        ContextRemainingText.Text = $"осталось {left:N0} ({leftPct:0}%)";
+
+        var system = Num(report, "system_tokens");
+        var history = Num(report, "history_tokens");
+        var tools = Num(report, "tool_tokens");
+        var compacted = report.TryGetProperty("compacted", out var c) && c.ValueKind == JsonValueKind.True;
+        var dropped = Num(report, "dropped_messages");
+        ContextDetail.Text = $"system {system:N0} · history {history:N0} · tools {tools:N0}" +
+                             (compacted ? $" · сжато, отброшено {dropped:N0}" : "");
     }
 
     private void OnStopClick(object? sender, RoutedEventArgs e) => _ = StopTaskAsync();
@@ -1493,6 +1521,15 @@ public partial class MainWindow : Window
     private void SetStatus(string text) => StatusText.Text = text;
     private void ScrollToEnd() => MessagesScroll.ScrollToEnd();
     private void ScrollTaskPanel() { }
+
+    private static double Num(JsonElement e, string prop)
+    {
+        return e.ValueKind == JsonValueKind.Object
+            && e.TryGetProperty(prop, out var v)
+            && v.ValueKind == JsonValueKind.Number
+            ? v.GetDouble()
+            : 0;
+    }
 
     private static string S(JsonElement e, string prop, string fallback = "")
     {

@@ -52,6 +52,7 @@ flowchart LR
 | 18 | Документация сборки/эксплуатации | ✅ | `BUILD.md`, `TEST_REPORT.md`, `BENCHMARKS.md`, `CODE_REVIEW.md` |
 | 19 | Авто-подтверждение (нон-стоп) | ✅ | чекбокс + `POST /api/permissions/auto-approve`; hard deny сохраняются |
 | 20 | Debug-режим и журналы | ✅ | кнопка Debug, `POST /api/debug`, `GET /api/logs`, файловые логи backend/UI |
+| 21 | Метрики контекста и скорости | ✅ | used/left, system/history/tools, TTFT, prompt/gen tok/s, отправлено/получено |
 
 ## 3. Что реально работает
 

@@ -63,6 +63,7 @@ pub struct ContextReport {
     pub history_tokens: usize,
     pub tool_tokens: usize,
     pub total_tokens: usize,
+    pub remaining_tokens: usize,
     pub budget: usize,
     pub used_ratio: f64,
     pub compacted: bool,
@@ -155,13 +156,15 @@ impl ContextManager {
         }
 
         let history_tokens = estimate_messages(&working);
+        let total_tokens = system_tokens + history_tokens + tool_tokens;
         let report = ContextReport {
             system_tokens,
             history_tokens,
             tool_tokens,
-            total_tokens: system_tokens + history_tokens + tool_tokens,
+            total_tokens,
+            remaining_tokens: budget.saturating_sub(total_tokens),
             budget,
-            used_ratio: (system_tokens + history_tokens + tool_tokens) as f64 / budget as f64,
+            used_ratio: total_tokens as f64 / budget as f64,
             compacted,
             dropped_messages: dropped,
             summary,
