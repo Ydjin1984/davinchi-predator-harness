@@ -149,7 +149,7 @@ pub struct ProviderRegistry {
 impl ProviderRegistry {
     pub async fn build(config: ConfigStore, vault: SecretVault) -> Result<Self> {
         let http = reqwest::Client::builder()
-            .user_agent(format!("DaVinchiDictator/{}", crate::VERSION))
+            .user_agent(format!("DaVinchiPredatorHarness/{}", crate::VERSION))
             .connect_timeout(std::time::Duration::from_secs(15))
             .build()?;
         let reg = Self { providers: Arc::new(RwLock::new(HashMap::new())), config, vault, http };

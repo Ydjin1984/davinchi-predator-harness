@@ -84,11 +84,11 @@ public partial class MainWindow : Window
             _tray = new TrayIcon
             {
                 Icon = new WindowIcon(stream),
-                ToolTipText = "DaVinchi Dictator — AI Harness",
+                ToolTipText = "DaVinchi Predator Harness",
                 IsVisible = true,
             };
             var menu = new NativeMenu();
-            var open = new NativeMenuItem("Открыть DaVinchi Dictator");
+            var open = new NativeMenuItem("Открыть DaVinchi Predator Harness");
             open.Click += (_, _) => ShowMainWindow();
             var quit = new NativeMenuItem("Выход");
             quit.Click += (_, _) => ExitApplication();
@@ -132,7 +132,7 @@ public partial class MainWindow : Window
         }
         e.Cancel = true;
         Hide();
-        _tray.ToolTipText = "DaVinchi Dictator работает в фоне. " + TopTaskText.Text;
+        _tray.ToolTipText = "DaVinchi Predator Harness работает в фоне. " + TopTaskText.Text;
     }
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -458,7 +458,7 @@ public partial class MainWindow : Window
     {
         _assistantText = new SelectableTextBlock { Text = "", TextWrapping = TextWrapping.Wrap, FontSize = 13, LineHeight = 20 };
         var stack = new StackPanel { Spacing = 6 };
-        stack.Children.Add(new TextBlock { Text = "DAVINCHI · AGENT", FontSize = 10, FontWeight = FontWeight.SemiBold, Foreground = Brush.Parse("#E11D2E") });
+        stack.Children.Add(new TextBlock { Text = "DAVINCHI PREDATOR · AGENT", FontSize = 10, FontWeight = FontWeight.SemiBold, Foreground = Brush.Parse("#E11D2E") });
         stack.Children.Add(_assistantText);
         _assistantBubble = new Border { Classes = { "message" }, Child = stack };
         MessagesPanel.Children.Add(_assistantBubble);
@@ -478,7 +478,7 @@ public partial class MainWindow : Window
         if (string.IsNullOrEmpty(text)) return;
         if (_assistantBubble == null) StartAssistantBubble();
         var stack = new StackPanel { Spacing = 6 };
-        stack.Children.Add(new TextBlock { Text = "DAVINCHI · AGENT", FontSize = 10, FontWeight = FontWeight.SemiBold, Foreground = Brush.Parse("#E11D2E") });
+        stack.Children.Add(new TextBlock { Text = "DAVINCHI PREDATOR · AGENT", FontSize = 10, FontWeight = FontWeight.SemiBold, Foreground = Brush.Parse("#E11D2E") });
         stack.Children.Add(MarkdownRenderer.Build(text));
         _assistantBubble!.Child = stack;
         ScrollToEnd();
@@ -490,7 +490,7 @@ public partial class MainWindow : Window
         var stack = new StackPanel { Spacing = 6 };
         stack.Children.Add(new TextBlock
         {
-            Text = isUser ? "ВЫ" : role == "assistant" ? "DAVINCHI · AGENT" : role.ToUpperInvariant(),
+            Text = isUser ? "ВЫ" : role == "assistant" ? "DAVINCHI PREDATOR · AGENT" : role.ToUpperInvariant(),
             FontSize = 10,
             FontWeight = FontWeight.SemiBold,
             Foreground = isUser ? Brush.Parse("#60A5FA") : Brush.Parse("#E11D2E")

@@ -1,4 +1,4 @@
-//! Local HTTP API for the DaVinchi Dictator runtime. Binds to loopback only.
+//! Local HTTP API for the DaVinchi Predator Harness runtime. Binds to loopback only.
 
 use axum::extract::{Multipart, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -140,8 +140,8 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
 
     let addr = format!("{}:{}", cfg.api.host, cfg.api.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!(%addr, "DaVinchi Dictator API listening on loopback");
-    println!("DaVinchi Dictator API: http://{addr}");
+    tracing::info!(%addr, "DaVinchi Predator Harness API listening on loopback");
+    println!("DaVinchi Predator Harness API: http://{addr}");
     println!("API token: {}", cfg.api.token);
     axum::serve(listener, app).await?;
     Ok(())
@@ -227,7 +227,7 @@ async fn log_tail(Query(q): Query<LogQuery>) -> Json<Value> {
 }
 
 async fn root() -> Json<Value> {
-    Json(json!({"name": "DaVinchi Dictator", "version": davinci_core::VERSION, "api": "loopback"}))
+    Json(json!({"name": "DaVinchi Predator Harness", "version": davinci_core::VERSION, "api": "loopback"}))
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {

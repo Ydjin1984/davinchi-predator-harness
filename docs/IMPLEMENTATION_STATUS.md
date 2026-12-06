@@ -26,7 +26,7 @@ flowchart LR
 | Голос | 90% | запись/VAD/whisper; TTS опционален |
 | Windows | 75% | clipboard/окна/скриншот/UIA через PowerShell |
 | Документация | 90% | BUILD/TEST/BENCH в этом каталоге |
-| Installer | 100% | `dist/DaVinchi-Dictator-Setup.exe` 53.3 MB, silent install/uninstall проверены |
+| Installer | 100% | `dist/DaVinchi-Predator-Harness-Setup.exe` 53.3 MB, silent install/uninstall проверены |
 
 ## 2. Критерии приёмки ТЗ
 

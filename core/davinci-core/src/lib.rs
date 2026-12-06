@@ -1,4 +1,4 @@
-//! DaVinchi Dictator core: an independent Windows-first agent harness.
+//! DaVinchi Predator Harness core: an independent Windows-first agent harness.
 //!
 //! The crate is split into explicit modules that mirror the product architecture:
 //! agent runtime, orchestrator, LLM providers, context, memory, tools, MCP,

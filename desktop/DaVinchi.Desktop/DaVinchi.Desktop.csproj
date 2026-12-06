@@ -3,6 +3,10 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
+    <AssemblyTitle>DaVinchi Predator Harness</AssemblyTitle>
+    <Product>DaVinchi Predator Harness</Product>
+    <Description>Native Windows AI Harness</Description>
+    <Company>DaVinchi Predator Harness contributors</Company>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
   </PropertyGroup>

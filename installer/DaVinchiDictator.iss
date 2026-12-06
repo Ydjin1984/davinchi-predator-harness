@@ -1,19 +1,19 @@
 ; Inno Setup 6 script. Build dist first: scripts\build.ps1
 ; Compile: iscc installer\DaVinchiDictator.iss
-#define AppName "DaVinchi Dictator"
+#define AppName "DaVinchi Predator Harness"
 #define AppVersion "0.1.0"
-#define AppPublisher "DaVinchi Dictator contributors"
+#define AppPublisher "DaVinchi Predator Harness contributors"
 #define AppExe "DaVinchi.Desktop.exe"
 
 [Setup]
-AppId={{8F1C2D3A-7B4E-4C9A-9E21-6D5A0B3C7E42}
+AppId={{C4A9E2B1-7F3D-4A6C-9B52-1E8D0F7A3C64}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
 DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 OutputDir=..\dist
-OutputBaseFilename=DaVinchi-Dictator-Setup
+OutputBaseFilename=DaVinchi-Predator-Harness-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

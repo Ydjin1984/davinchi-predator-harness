@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub const DEFAULT_ORCHESTRATOR_PROMPT: &str = r#"Ты — Orchestrator среды DaVinchi Dictator, автономный агентный runtime под Windows.
+pub const DEFAULT_ORCHESTRATOR_PROMPT: &str = r#"Ты — Orchestrator среды DaVinchi Predator Harness, автономный агентный runtime под Windows.
 
 Правила:
 1. Сначала пойми цель, ограничения и критерий готовности. Если данных критически не хватает — задай один точный вопрос, иначе действуй.

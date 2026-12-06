@@ -111,7 +111,7 @@ impl McpManager {
             events,
             registry,
             http: reqwest::Client::builder()
-                .user_agent("DaVinchiDictator-MCP/0.1")
+                .user_agent("DaVinchiPredatorHarness-MCP/0.1")
                 .timeout(Duration::from_secs(120))
                 .build()
                 .expect("http client"),
@@ -162,7 +162,7 @@ impl McpManager {
                 json!({
                     "protocolVersion": "2025-06-18",
                     "capabilities": {"roots": {"listChanged": false}, "sampling": {}},
-                    "clientInfo": {"name": "DaVinchi Dictator", "version": crate::VERSION}
+                    "clientInfo": {"name": "DaVinchi Predator Harness", "version": crate::VERSION}
                 }),
             )
             .await?;

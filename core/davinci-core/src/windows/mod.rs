@@ -220,7 +220,7 @@ try {{
   $texts.Item(0).AppendChild($t.CreateTextNode({title_json})) | Out-Null
   $texts.Item(1).AppendChild($t.CreateTextNode({msg_json})) | Out-Null
   $toast = [Windows.UI.Notifications.ToastNotification]::new($t)
-  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('DaVinchi Dictator').Show($toast)
+  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('DaVinchi Predator Harness').Show($toast)
   'ok'
 }} catch {{ Write-Output ('toast-unavailable: ' + $_.Exception.Message) }}
 "#

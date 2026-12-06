@@ -347,7 +347,7 @@ impl Tool for HttpFetch {
         }
         let method = args.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
         let client = reqwest::Client::builder()
-            .user_agent("DaVinchiDictator/0.1")
+            .user_agent("DaVinchiPredatorHarness/0.1")
             .timeout(Duration::from_secs(45))
             .redirect(reqwest::redirect::Policy::limited(5))
             .build()?;
@@ -518,7 +518,7 @@ impl Tool for SystemNotify {
         def("system_notify", "Показать системное уведомление Windows.", json!({"type":"object","properties":{"title":{"type":"string"},"message":{"type":"string"}},"required":["title","message"]}), ToolPermission::ApprovalRequired)
     }
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
-        let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("DaVinchi Dictator");
+        let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("DaVinchi Predator Harness");
         let message = args.get("message").and_then(|v| v.as_str()).unwrap_or("");
         ctx.events.publish("system.notify", ctx.task_id.clone(), ctx.session_id.clone(), json!({"title": title, "message": message}));
         crate::windows::notify(title, message).await?;

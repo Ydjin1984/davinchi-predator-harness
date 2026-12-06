@@ -1,4 +1,4 @@
-# DaVinchi Dictator
+# DaVinchi Predator Harness
 
 **Native Windows AI Harness** — самостоятельный агентный runtime с чатом, инструментами, памятью, MCP, голосом и локальным API. Rust core + Avalonia UI. Без Telegram и macOS.
 
@@ -45,7 +45,7 @@ dotnet publish desktop/DaVinchi.Desktop/DaVinchi.Desktop.csproj -c Release -r wi
 Copy-Item target/release/davinci.exe dist/DaVinchi-Dictator/
 .\dist\DaVinchi-Dictator\DaVinchi.Desktop.exe
 # или установщик:
-.\dist\DaVinchi-Dictator-Setup.exe
+.\dist\DaVinchi-Predator-Harness-Setup.exe
 ```
 
 GUI сам поднимет runtime. Конфигурация: `%LOCALAPPDATA%\davinchi\DaVinchiDictator\data\config.json`. Подробности — [docs/BUILD.md](docs/BUILD.md).

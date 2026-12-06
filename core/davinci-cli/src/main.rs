@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(name = "davinci", version, about = "DaVinchi Dictator native Windows AI harness")]
+#[command(name = "davinci", version, about = "DaVinchi Predator Harness native Windows AI harness")]
 struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
@@ -235,7 +235,7 @@ async fn memory_cmd(path: PathBuf, cmd: MemoryCmd) -> Result<()> {
 }
 
 async fn doctor(path: PathBuf) -> Result<()> {
-    println!("DaVinchi Dictator doctor\n======================");
+    println!("DaVinchi Predator Harness doctor\n================================");
     println!("config: {}", path.display());
     let cfg = AppConfig::load_or_default(&path)?;
     println!("data:   {}", cfg.data_dir);

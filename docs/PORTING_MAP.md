@@ -1,6 +1,6 @@
 # Карта портирования
 
-> Сопоставление фактических механизмов Telegram Dictator и реализации DaVinchi Dictator. «Портировано» означает реально работающий код и проверку, а не наличие файла.
+> Сопоставление фактических механизмов Telegram Dictator и реализации DaVinchi Predator Harness. «Портировано» означает реально работающий код и проверку, а не наличие файла.
 
 ## 1. Общая карта
 
@@ -14,7 +14,7 @@ flowchart LR
         O5["Whisper VM"]
         O6["Mac MCP"]
     end
-    subgraph Windows["DaVinchi Dictator"]
+    subgraph Windows["DaVinchi Predator Harness"]
         W1["Rust runtime"]
         W2["Avalonia GUI"]
         W3["Axum loopback API"]
@@ -94,4 +94,3 @@ flowchart LR
 | WSL2/Hyper-V | не обязательны | базовая функциональность нативная |
 | faster-whisper | whisper.cpp | уже установленный GPU-сервер, меньше зависимостей |
 | Полный sandbox | allowlist + approvals + отдельные процессы | VM-изоляция вне базовой поставки |
-

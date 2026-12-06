@@ -1,6 +1,6 @@
-# Архитектура DaVinchi Dictator
+# Архитектура DaVinchi Predator Harness
 
-> DaVinchi Dictator — самостоятельный нативный AI Harness для Windows 10/11 x64. Ядро — Rust, интерфейс — Avalonia UI, транспорт между ними — локальный HTTP API на loopback. Telegram и macOS не используются.
+> DaVinchi Predator Harness — самостоятельный нативный AI Harness для Windows 10/11 x64. Ядро — Rust, интерфейс — Avalonia UI, транспорт между ними — локальный HTTP API на loopback. Telegram и macOS не используются.
 
 ## 1. Обзор
 
@@ -226,4 +226,3 @@ sequenceDiagram
 - Markdown-рендерер GUI поддерживает заголовки, списки, таблицы, код и базовую подсветку; это не полноценный CommonMark.
 - TTS опционален (SAPI), качество зависит от установленного голоса.
 - Установщик/портативная сборка описаны в `docs/BUILD.md`; кодовая подпись не настроена.
-
