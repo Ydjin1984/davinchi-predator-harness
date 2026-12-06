@@ -1,0 +1,20 @@
+[package]
+name = "davinci-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "davinci"
+path = "src/main.rs"
+
+[dependencies]
+davinci-core = { path = "../davinci-core" }
+davinci-api = { path = "../davinci-api" }
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true

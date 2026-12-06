@@ -1,0 +1,723 @@
+//! Local HTTP API for the DaVinchi Dictator runtime. Binds to loopback only.
+
+use axum::extract::{Multipart, Path, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use davinci_core::agent_runtime::Runtime;
+use davinci_core::config::AppConfig;
+use davinci_core::error::HarnessError;
+use davinci_core::mcp::McpServerConfig;
+use davinci_core::model::*;
+use davinci_core::orchestrator::Orchestrator;
+use davinci_core::scheduler::Scheduler;
+use davinci_core::secrets::SecretVault;
+use davinci_core::voice::{VoiceEngine, VoiceSession};
+use futures_util::stream::Stream;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::broadcast;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub runtime: Arc<Runtime>,
+    pub scheduler: Arc<Scheduler>,
+    pub orchestrator: Orchestrator,
+    pub voice: Arc<VoiceSession>,
+    pub voice_engine: Arc<VoiceEngine>,
+    pub vault: SecretVault,
+    pub started: Instant,
+}
+
+pub struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+
+impl From<HarnessError> for ApiError {
+    fn from(e: HarnessError) -> Self {
+        let status = match &e {
+            HarnessError::NotFound(_) => StatusCode::NOT_FOUND,
+            HarnessError::PermissionDenied(_) => StatusCode::FORBIDDEN,
+            HarnessError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+            HarnessError::ApprovalRequired(_) => StatusCode::CONFLICT,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        ApiError(status, e.to_string())
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    }
+}
+
+pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
+    let runtime = Runtime::new(config_path).await?;
+    let cfg = runtime.app_config();
+    let scheduler = Scheduler::new(runtime.store.clone(), runtime.clone(), runtime.events.clone());
+    scheduler.start();
+    let voice = Arc::new(VoiceSession::default());
+    let voice_engine = Arc::new(VoiceEngine::new(cfg.voice.clone()));
+    let vault = SecretVault::new(runtime.store.clone());
+    let state = AppState {
+        runtime: runtime.clone(),
+        scheduler,
+        orchestrator: Orchestrator::new(runtime.clone()),
+        voice,
+        voice_engine,
+        vault,
+        started: Instant::now(),
+    };
+
+    let app = Router::new()
+        .route("/", get(root))
+        .route("/api/health", get(health))
+        .route("/api/state", get(state_view))
+        .route("/api/config", get(get_config).put(put_config))
+        .route("/api/config/general", put(put_general_config))
+        .route("/api/config/voice", put(put_voice_config))
+        .route("/api/system", get(system_view))
+        .route("/api/audit", get(audit))
+        .route("/api/sessions", get(list_sessions).post(create_session))
+        .route("/api/sessions/{id}", get(get_session).delete(delete_session))
+        .route("/api/sessions/{id}/messages", get(session_messages))
+        .route("/api/chat", post(chat))
+        .route("/api/structured", post(structured))
+        .route("/api/tasks", get(list_tasks))
+        .route("/api/tasks/{id}", get(get_task))
+        .route("/api/tasks/{id}/cancel", post(cancel_task))
+        .route("/api/tasks/{id}/pause", post(pause_task))
+        .route("/api/tasks/{id}/resume", post(resume_task))
+        .route("/api/tasks/{id}/events", get(task_events))
+        .route("/api/approvals", get(list_approvals))
+        .route("/api/approvals/{id}", post(resolve_approval))
+        .route("/api/events", get(events))
+        .route("/api/agents", get(list_agents))
+        .route("/api/agents/{id}", put(update_agent))
+        .route("/api/providers", get(list_providers).post(add_provider))
+        .route("/api/providers/{id}", put(update_provider))
+        .route("/api/providers/{id}/secret", post(set_provider_secret))
+        .route("/api/providers/{id}/test", post(test_provider))
+        .route("/api/providers/{id}/models", get(provider_models))
+        .route("/api/tools", get(list_tools))
+        .route("/api/memory", get(list_memory).post(save_memory))
+        .route("/api/memory/search", post(search_memory))
+        .route("/api/memory/merge", post(merge_memory))
+        .route("/api/memory/{id}", delete(delete_memory))
+        .route("/api/memory/{id}/trust", post(set_memory_trust))
+        .route("/api/mcp", get(list_mcp).post(add_mcp))
+        .route("/api/mcp/{id}", delete(delete_mcp))
+        .route("/api/mcp/{id}/connect", post(connect_mcp))
+        .route("/api/mcp/{id}/disconnect", post(disconnect_mcp))
+        .route("/api/mcp/{id}/restart", post(restart_mcp))
+        .route("/api/schedules", get(list_schedules).post(create_schedule))
+        .route("/api/schedules/{id}", delete(delete_schedule))
+        .route("/api/schedules/{id}/enable", post(enable_schedule))
+        .route("/api/voice/status", get(voice_status))
+        .route("/api/voice/start", post(voice_start))
+        .route("/api/voice/stop", post(voice_stop))
+        .route("/api/voice/transcribe", post(voice_transcribe))
+        .route("/api/voice/speak", post(voice_speak))
+        .route_layer(middleware::from_fn_with_state(state.clone(), auth))
+        .with_state(state);
+
+    let addr = format!("{}:{}", cfg.api.host, cfg.api.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    tracing::info!(%addr, "DaVinchi Dictator API listening on loopback");
+    println!("DaVinchi Dictator API: http://{addr}");
+    println!("API token: {}", cfg.api.token);
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn auth(State(state): State<AppState>, req: Request, next: Next) -> Result<Response, StatusCode> {
+    if req.uri().path() == "/api/health" || req.uri().path() == "/" {
+        return Ok(next.run(req).await);
+    }
+    let expected = state.runtime.app_config().api.token;
+    let header_ok = req
+        .headers()
+        .get("x-davinci-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v == expected)
+        .unwrap_or(false);
+    let query_ok = req.uri().query().map(|q| {
+        q.split('&').any(|p| p == format!("token={expected}"))
+    }).unwrap_or(false);
+    if header_ok || query_ok {
+        Ok(next.run(req).await)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+async fn root() -> Json<Value> {
+    Json(json!({"name": "DaVinchi Dictator", "version": davinci_core::VERSION, "api": "loopback"}))
+}
+
+async fn health(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "version": davinci_core::VERSION,
+        "uptime_secs": state.started.elapsed().as_secs(),
+        "workspace": state.runtime.app_config().workspace_root,
+    }))
+}
+
+async fn state_view(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let counts = state.runtime.store.counts()?;
+    let usage = state.runtime.store.usage_summary()?;
+    let gpu = davinci_core::windows::gpu_status().await;
+    let memory = davinci_core::windows::memory_status().await;
+    Ok(Json(json!({
+        "counts": counts,
+        "usage": usage,
+        "gpu": gpu,
+        "memory": memory,
+        "active_tasks": state.orchestrator.active_tasks(),
+        "connected_mcp": state.runtime.mcp.connected(),
+        "voice_recording": state.voice.is_recording(),
+        "scheduler": state.scheduler.list().unwrap_or_default(),
+    })))
+}
+
+async fn get_config(State(state): State<AppState>) -> Json<Value> {
+    let cfg = state.runtime.app_config();
+    let mut v = serde_json::to_value(&cfg).unwrap_or(Value::Null);
+    if let Some(providers) = v.get_mut("providers").and_then(|p| p.as_array_mut()) {
+        for p in providers {
+            if let Some(obj) = p.as_object_mut() {
+                obj.remove("api_key_secret");
+                if let Some(id) = obj.get("id").and_then(|i| i.as_str()) {
+                    if let Ok(Some(masked)) = state.vault.masked(&format!("{id}_api_key")) {
+                        obj.insert("api_key_masked".into(), Value::String(masked));
+                    }
+                }
+            }
+        }
+    }
+    Json(v)
+}
+
+async fn put_config(State(state): State<AppState>, Json(mut cfg): Json<AppConfig>) -> Result<Json<Value>, ApiError> {
+    cfg.normalize();
+    state.runtime.config.update(|c| *c = cfg.clone())?;
+    state.runtime.reload().await?;
+    Ok(Json(json!({"ok": true, "config": cfg})))
+}
+
+#[derive(Deserialize)]
+struct GeneralConfigBody {
+    workspace_root: Option<String>,
+    language: Option<String>,
+}
+
+async fn put_general_config(State(state): State<AppState>, Json(body): Json<GeneralConfigBody>) -> Result<Json<Value>, ApiError> {
+    state.runtime.config.update(|c| {
+        if let Some(w) = &body.workspace_root {
+            if !w.trim().is_empty() {
+                c.workspace_root = w.clone();
+                if !c.permissions.allowed_roots.contains(w) {
+                    c.permissions.allowed_roots.push(w.clone());
+                }
+            }
+        }
+        if let Some(l) = &body.language {
+            c.ui.language = l.clone();
+        }
+    })?;
+    state.runtime.reload().await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct VoiceConfigBody {
+    whisper_server_url: Option<String>,
+    language: Option<String>,
+    push_to_talk_hotkey: Option<String>,
+    vad_threshold: Option<f32>,
+    tts_enabled: Option<bool>,
+}
+
+async fn put_voice_config(State(state): State<AppState>, Json(body): Json<VoiceConfigBody>) -> Result<Json<Value>, ApiError> {
+    state.runtime.config.update(|c| {
+        if let Some(v) = &body.whisper_server_url { c.voice.whisper_server_url = v.clone(); }
+        if let Some(v) = &body.language { c.voice.language = v.clone(); }
+        if let Some(v) = &body.push_to_talk_hotkey { c.voice.push_to_talk_hotkey = v.clone(); }
+        if let Some(v) = body.vad_threshold { c.voice.vad_threshold = v; }
+        if let Some(v) = body.tts_enabled { c.voice.tts_enabled = v; }
+    })?;
+    Ok(Json(json!({"ok": true, "note":"voice settings apply after runtime restart"})))
+}
+
+async fn system_view() -> Json<Value> {
+    Json(json!({
+        "memory": davinci_core::windows::memory_status().await,
+        "gpu": davinci_core::windows::gpu_status().await,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "cpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+    }))
+}
+
+async fn audit(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(state.runtime.store.list_audit(300)?)))
+}
+
+async fn list_sessions(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(state.runtime.store.list_sessions(false)?)))
+}
+
+#[derive(Deserialize)]
+struct CreateSessionBody {
+    title: Option<String>,
+    agent_id: Option<String>,
+}
+
+async fn create_session(State(state): State<AppState>, Json(body): Json<CreateSessionBody>) -> Result<Json<Value>, ApiError> {
+    let agent = body.agent_id.unwrap_or_else(|| state.runtime.app_config().agents.first().map(|a| a.id.clone()).unwrap_or_else(|| "orchestrator".into()));
+    let s = Session::new(body.title.unwrap_or_else(|| "Новая сессия".into()), agent);
+    state.runtime.store.create_session(&s)?;
+    Ok(Json(json!(s)))
+}
+
+async fn get_session(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let s = state.runtime.store.get_session(&id)?.ok_or_else(|| HarnessError::NotFound(id.clone()))?;
+    let messages = state.runtime.store.list_messages(&id, 500)?;
+    Ok(Json(json!({"session": s, "messages": messages})))
+}
+
+async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    state.runtime.store.delete_session(&id)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn session_messages(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(state.runtime.store.list_messages(&id, 500)?)))
+}
+
+#[derive(Deserialize)]
+struct ChatBody {
+    session_id: Option<String>,
+    agent_id: Option<String>,
+    message: String,
+}
+
+async fn chat(State(state): State<AppState>, Json(body): Json<ChatBody>) -> Result<Json<Value>, ApiError> {
+    if body.message.trim().is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "message is empty".into()));
+    }
+    let agent = body.agent_id.unwrap_or_else(|| "orchestrator".into());
+    let task = state.runtime.start_task(body.session_id, &agent, &body.message).await?;
+    Ok(Json(json!({"task": task})))
+}
+
+#[derive(Deserialize)]
+struct StructuredBody {
+    provider_id: Option<String>,
+    model: Option<String>,
+    system: Option<String>,
+    prompt: String,
+    schema: Value,
+}
+
+async fn structured(State(state): State<AppState>, Json(body): Json<StructuredBody>) -> Result<Json<Value>, ApiError> {
+    let cfg = state.runtime.app_config();
+    let provider_id = body.provider_id.unwrap_or(cfg.default_provider.clone());
+    let model = body.model.or_else(|| cfg.provider(&provider_id).map(|p| p.model.clone())).unwrap_or_default();
+    let system = body.system.unwrap_or_else(|| "Return only JSON matching the requested schema.".into());
+    let v = state.runtime.structured_chat(&provider_id, &model, &system, &body.prompt, body.schema).await?;
+    Ok(Json(v))
+}
+
+async fn list_tasks(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(state.runtime.store.list_tasks(300)?)))
+}
+
+async fn get_task(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let task = state.runtime.store.get_task(&id)?.ok_or_else(|| HarnessError::NotFound(id.clone()))?;
+    let messages = state.runtime.store.messages_for_task(&id)?;
+    let events = events_json(&state.runtime.store.list_events(&id, 0, 2000)?);
+    Ok(Json(json!({"task": task, "messages": messages, "events": events})))
+}
+
+async fn cancel_task(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let found = state.runtime.cancel_task(&id);
+    Ok(Json(json!({"ok": true, "running_control_found": found})))
+}
+
+async fn pause_task(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let found = state.runtime.pause_task(&id);
+    if !found {
+        return Err(ApiError(StatusCode::CONFLICT, "task is not running".into()));
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn resume_task(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(state.runtime.resume_task(&id).await?)))
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    after: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn task_events(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<EventsQuery>) -> Result<Json<Value>, ApiError> {
+    let events = events_json(&state.runtime.store.list_events(&id, q.after.unwrap_or(0), q.limit.unwrap_or(2000))?);
+    Ok(Json(json!(events)))
+}
+
+async fn list_approvals(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(state.runtime.store.pending_approvals()?)))
+}
+
+#[derive(Deserialize)]
+struct ApprovalBody {
+    approved: bool,
+    #[serde(default)]
+    remember: bool,
+}
+
+async fn resolve_approval(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<ApprovalBody>) -> Result<Json<Value>, ApiError> {
+    let task = state.runtime.resolve_approval(&id, body.approved, body.remember).await?;
+    Ok(Json(json!(task)))
+}
+
+#[derive(Deserialize)]
+struct EventsFilter {
+    task_id: Option<String>,
+    session_id: Option<String>,
+}
+
+async fn events(State(state): State<AppState>, Query(filter): Query<EventsFilter>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.runtime.events.subscribe();
+    let stream = futures_util::stream::unfold((rx, filter), |(mut rx, filter)| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if let Some(t) = &filter.task_id {
+                        if ev.task_id.as_deref() != Some(t.as_str()) {
+                            continue;
+                        }
+                    }
+                    if let Some(s) = &filter.session_id {
+                        if ev.session_id.as_deref() != Some(s.as_str()) {
+                            continue;
+                        }
+                    }
+                    let data = serde_json::to_string(&ev).unwrap_or_default();
+                    let event = Event::default().event(ev.kind.clone()).data(data);
+                    return Some((Ok(event), (rx, filter)));
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    let event = Event::default().event("lagged").data(json!({"skipped": n}).to_string());
+                    return Some((Ok(event), (rx, filter)));
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default())
+}
+
+async fn list_agents(State(state): State<AppState>) -> Json<Value> {
+    Json(json!(state.orchestrator.agents()))
+}
+
+async fn update_agent(State(state): State<AppState>, Path(id): Path<String>, Json(mut agent): Json<AgentProfile>) -> Result<Json<Value>, ApiError> {
+    if agent.id != id {
+        agent.id = id;
+    }
+    state.runtime.config.update(|c| {
+        if let Some(existing) = c.agents.iter_mut().find(|a| a.id == agent.id) {
+            *existing = agent.clone();
+        } else {
+            c.agents.push(agent.clone());
+        }
+    })?;
+    state.runtime.reload().await?;
+    Ok(Json(json!(agent)))
+}
+
+async fn list_providers(State(state): State<AppState>) -> Json<Value> {
+    let cfg = state.runtime.app_config();
+    let providers: Vec<Value> = cfg.providers.iter().map(|p| json!({
+        "id": p.id, "name": p.name, "kind": p.kind, "base_url": p.base_url, "model": p.model,
+        "context_window": p.context_window, "max_output_tokens": p.max_output_tokens,
+        "stream": p.stream, "tool_calling": p.tool_calling, "has_key": p.api_key_secret.as_ref().map(|n| state.vault.get(n).ok().flatten().is_some()).unwrap_or(false),
+    })).collect();
+    Json(json!(providers))
+}
+
+async fn add_provider(State(state): State<AppState>, Json(p): Json<ProviderConfig>) -> Result<Json<Value>, ApiError> {
+    state.runtime.config.update(|c| {
+        c.providers.retain(|x| x.id != p.id);
+        c.providers.push(p.clone());
+    })?;
+    state.runtime.reload().await?;
+    Ok(Json(json!(p)))
+}
+
+async fn update_provider(State(state): State<AppState>, Path(id): Path<String>, Json(mut p): Json<ProviderConfig>) -> Result<Json<Value>, ApiError> {
+    p.id = id;
+    state.runtime.config.update(|c| {
+        if let Some(existing) = c.providers.iter_mut().find(|x| x.id == p.id) {
+            let secret = existing.api_key_secret.clone();
+            *existing = p.clone();
+            if existing.api_key_secret.is_none() {
+                existing.api_key_secret = secret;
+            }
+        } else {
+            c.providers.push(p.clone());
+        }
+    })?;
+    state.runtime.reload().await?;
+    Ok(Json(json!(p)))
+}
+
+#[derive(Deserialize)]
+struct SecretBody {
+    value: String,
+}
+
+async fn set_provider_secret(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<SecretBody>) -> Result<Json<Value>, ApiError> {
+    let key = format!("{id}_api_key");
+    state.vault.set(&key, &body.value)?;
+    state.runtime.config.update(|c| {
+        if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
+            p.api_key_secret = Some(key.clone());
+        }
+    })?;
+    state.runtime.reload().await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn test_provider(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let models = state.runtime.providers.list_models(&id).await?;
+    Ok(Json(json!({"ok": true, "models": models})))
+}
+
+async fn provider_models(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let models = state.runtime.providers.list_models(&id).await?;
+    Ok(Json(json!(models)))
+}
+
+async fn list_tools(State(state): State<AppState>) -> Json<Value> {
+    let cfg = state.runtime.app_config();
+    let agent = cfg.agents.first().cloned().unwrap_or_else(|| AgentProfile::orchestrator(&cfg.default_provider, ""));
+    let defs = state.runtime.tools.defs_for(&agent, &[]);
+    Json(json!(defs))
+}
+
+async fn list_memory(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(state.runtime.memory.list(500)?)))
+}
+
+#[derive(Deserialize)]
+struct SaveMemoryBody {
+    kind: String,
+    text: String,
+    source: Option<String>,
+    trust: Option<String>,
+}
+
+async fn save_memory(State(state): State<AppState>, Json(body): Json<SaveMemoryBody>) -> Result<Json<Value>, ApiError> {
+    let trust = match body.trust.as_deref() {
+        Some("trusted") => TrustLevel::Trusted,
+        Some("validated") => TrustLevel::Validated,
+        _ => TrustLevel::Candidate,
+    };
+    let rec = state.runtime.memory.save(&body.kind, &body.text, body.source.as_deref().unwrap_or("api"), trust)?;
+    Ok(Json(json!(rec)))
+}
+
+#[derive(Deserialize)]
+struct SearchMemoryBody {
+    query: String,
+    limit: Option<usize>,
+}
+
+async fn search_memory(State(state): State<AppState>, Json(body): Json<SearchMemoryBody>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(state.runtime.memory.search(&body.query, body.limit.unwrap_or(10)).await?)))
+}
+
+async fn delete_memory(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    state.runtime.memory.delete(&id)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct TrustBody {
+    trust: String,
+}
+
+async fn set_memory_trust(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<TrustBody>) -> Result<Json<Value>, ApiError> {
+    let trust = match body.trust.as_str() {
+        "trusted" => TrustLevel::Trusted,
+        "validated" => TrustLevel::Validated,
+        _ => TrustLevel::Candidate,
+    };
+    state.runtime.memory.set_trust(&id, trust)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn merge_memory(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!({"removed": state.runtime.memory.merge_duplicates()?})))
+}
+
+async fn list_mcp(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!({
+        "servers": state.runtime.mcp.list_configs()?,
+        "connected": state.runtime.mcp.connected(),
+        "tools": state.runtime.mcp.tools(),
+        "resources": state.runtime.mcp.resources(),
+        "prompts": state.runtime.mcp.prompts(),
+    })))
+}
+
+async fn add_mcp(State(state): State<AppState>, Json(cfg): Json<McpServerConfig>) -> Result<Json<Value>, ApiError> {
+    state.runtime.store.put_mcp_server(
+        &cfg.id,
+        &cfg.name,
+        &cfg.transport,
+        cfg.command.as_deref(),
+        &json!(cfg.args),
+        cfg.url.as_deref(),
+        &json!(cfg.headers),
+    )?;
+    state.runtime.mcp.connect(cfg.clone()).await?;
+    state.runtime.mcp.register_tools(&state.runtime.tools);
+    Ok(Json(json!({"ok": true, "server": cfg})))
+}
+
+async fn delete_mcp(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    state.runtime.mcp.disconnect(&id).await;
+    state.runtime.store.delete_mcp_server(&id)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn connect_mcp(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let cfg = state.runtime.mcp.list_configs()?.into_iter().find(|c| c.id == id).ok_or_else(|| HarnessError::NotFound(id.clone()))?;
+    state.runtime.mcp.connect(cfg).await?;
+    state.runtime.mcp.register_tools(&state.runtime.tools);
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn disconnect_mcp(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    state.runtime.mcp.disconnect(&id).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn restart_mcp(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    state.runtime.mcp.restart(&id).await?;
+    state.runtime.mcp.register_tools(&state.runtime.tools);
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn list_schedules(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(state.scheduler.list()?)))
+}
+
+#[derive(Deserialize)]
+struct ScheduleBody {
+    title: String,
+    kind: String,
+    expression: String,
+    payload: Option<Value>,
+}
+
+async fn create_schedule(State(state): State<AppState>, Json(body): Json<ScheduleBody>) -> Result<Json<Value>, ApiError> {
+    let s = state.scheduler.create(&body.title, &body.kind, &body.expression, body.payload.unwrap_or(json!({})))?;
+    Ok(Json(json!(s)))
+}
+
+async fn delete_schedule(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    state.scheduler.delete(&id)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct EnableBody {
+    enabled: bool,
+}
+
+async fn enable_schedule(State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<EnableBody>) -> Result<Json<Value>, ApiError> {
+    state.scheduler.set_enabled(&id, body.enabled)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn voice_status(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "recording": state.voice.is_recording(),
+        "elapsed_ms": state.voice.elapsed().map(|d| d.as_millis() as u64),
+        "config": state.runtime.app_config().voice,
+    }))
+}
+
+async fn voice_start(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let max = state.runtime.app_config().voice.max_record_secs;
+    state.voice.start(max)?;
+    Ok(Json(json!({"ok": true, "max_secs": max})))
+}
+
+async fn voice_stop(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let started = Instant::now();
+    let captured = tokio::task::spawn_blocking(move || state.voice.stop())
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    let text = state.voice_engine.transcribe_samples(&captured.samples, captured.sample_rate).await?;
+    Ok(Json(json!({"text": text, "latency_ms": started.elapsed().as_millis() as u64})))
+}
+
+async fn voice_transcribe(State(state): State<AppState>, mut multipart: Multipart) -> Result<Json<Value>, ApiError> {
+    let mut data: Option<Vec<u8>> = None;
+    while let Some(field) = multipart.next_field().await.map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))? {
+        if field.name() == Some("file") {
+            data = Some(field.bytes().await.map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?.to_vec());
+        }
+    }
+    let data = data.ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "file field is required".into()))?;
+    let tmp = std::env::temp_dir().join(format!("davinci-upload-{}.wav", uuid::Uuid::new_v4().simple()));
+    tokio::fs::write(&tmp, &data).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let result = state.voice_engine.transcribe_file(&tmp).await;
+    let _ = tokio::fs::remove_file(&tmp).await;
+    Ok(Json(json!({"text": result?})))
+}
+
+#[derive(Deserialize)]
+struct SpeakBody {
+    text: String,
+}
+
+async fn voice_speak(State(state): State<AppState>, Json(body): Json<SpeakBody>) -> Result<Json<Value>, ApiError> {
+    state.voice_engine.speak(&body.text).await?;
+    Ok(Json(json!({"ok": true})))
+}
+fn events_json(events: &[(i64, davinci_core::model::TaskEvent)]) -> Vec<Value> {
+    events
+        .iter()
+        .map(|(seq, e)| json!({
+            "seq": seq,
+            "id": e.id,
+            "task_id": e.task_id,
+            "session_id": e.session_id,
+            "kind": e.kind,
+            "data": e.data,
+            "created_at": e.created_at,
+        }))
+        .collect()
+}

@@ -1,0 +1,572 @@
+use super::*;
+use crate::model::{PlanStep, PlanStepStatus, ToolPermission};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub fn all() -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(PlanUpdate),
+        Arc::new(FsRead),
+        Arc::new(FsWrite),
+        Arc::new(FsList),
+        Arc::new(FsSearch),
+        Arc::new(ShellRun),
+        Arc::new(HttpFetch),
+        Arc::new(MemorySearch),
+        Arc::new(MemorySave),
+        Arc::new(ClipboardRead),
+        Arc::new(ClipboardWrite),
+        Arc::new(Screenshot),
+        Arc::new(WindowsList),
+        Arc::new(UiTree),
+        Arc::new(AppOpen),
+        Arc::new(SystemNotify),
+        Arc::new(SystemInfo),
+        Arc::new(Delegate),
+    ]
+}
+
+pub struct PlanUpdate;
+#[async_trait]
+impl Tool for PlanUpdate {
+    fn def(&self) -> ToolDef {
+        def(
+            "plan_update",
+            "Обновить план задачи. Вызывай после планирования и при изменении плана.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "steps": {"type": "array", "items": {"type": "object", "properties": {
+                        "title": {"type": "string"},
+                        "status": {"type": "string", "enum": ["pending","in_progress","completed","skipped","failed"]},
+                        "note": {"type": "string"}
+                    }, "required": ["title"]}},
+                    "current_step": {"type": "integer"},
+                    "summary": {"type": "string"}
+                },
+                "required": ["steps"]
+            }),
+            ToolPermission::ReadOnly,
+        )
+    }
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let steps = args.get("steps").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        if steps.is_empty() {
+            return Err(HarnessError::InvalidInput("steps must not be empty".into()));
+        }
+        if steps.len() > 30 {
+            return Err(HarnessError::InvalidInput("plan is limited to 30 steps".into()));
+        }
+        Ok(ToolOutput::ok(format!("План принят: {} шагов.", steps.len())))
+    }
+}
+
+pub struct FsRead;
+#[async_trait]
+impl Tool for FsRead {
+    fn def(&self) -> ToolDef {
+        def(
+            "fs_read",
+            "Прочитать текстовый файл из разрешённого каталога. Возвращает содержимое и признак обрезки.",
+            json!({"type":"object","properties":{
+                "path":{"type":"string","description":"Путь относительно workspace или абсолютный внутри разрешённых корней"},
+                "max_bytes":{"type":"integer","default":200000}
+            },"required":["path"]}),
+            ToolPermission::ReadOnly,
+        )
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let path = resolve_path(ctx, args.get("path").and_then(|v| v.as_str()).ok_or_else(|| HarnessError::InvalidInput("path is required".into()))?)?;
+        let max = args.get("max_bytes").and_then(|v| v.as_u64()).unwrap_or(200_000) as usize;
+        let max = max.min(ctx.config.permissions.max_tool_output_bytes).max(1024);
+        let meta = tokio::fs::metadata(&path).await?;
+        if meta.is_dir() {
+            return Err(HarnessError::Tool(format!("{} is a directory", path.display())));
+        }
+        if meta.len() > 50 * 1024 * 1024 {
+            return Err(HarnessError::Tool("file is larger than 50 MiB".into()));
+        }
+        let bytes = tokio::fs::read(&path).await?;
+        if bytes.iter().take(4096).any(|b| *b == 0) {
+            return Ok(ToolOutput::ok(format!("[бинарный файл, {} байт, содержимое не показано]", bytes.len())));
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let truncated = text.len() > max;
+        let body: String = text.chars().take(max).collect();
+        Ok(ToolOutput::ok(format!(
+            "FILE: {}\nBYTES: {}\nTRUNCATED: {}\n---\n{}",
+            path.display(),
+            bytes.len(),
+            truncated,
+            body
+        )))
+    }
+}
+
+pub struct FsWrite;
+#[async_trait]
+impl Tool for FsWrite {
+    fn def(&self) -> ToolDef {
+        def(
+            "fs_write",
+            "Создать или полностью перезаписать текстовый файл в разрешённом каталоге.",
+            json!({"type":"object","properties":{
+                "path":{"type":"string"},
+                "content":{"type":"string"},
+                "create_dirs":{"type":"boolean","default":true}
+            },"required":["path","content"]}),
+            ToolPermission::WorkspaceWrite,
+        )
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let path = resolve_path(ctx, args.get("path").and_then(|v| v.as_str()).ok_or_else(|| HarnessError::InvalidInput("path is required".into()))?)?;
+        let content = args.get("content").and_then(|v| v.as_str()).unwrap_or_default();
+        if content.len() > 5 * 1024 * 1024 {
+            return Err(HarnessError::Tool("content exceeds 5 MiB".into()));
+        }
+        if args.get("create_dirs").and_then(|v| v.as_bool()).unwrap_or(true) {
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+        }
+        let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
+        tokio::fs::write(&tmp, content.as_bytes()).await?;
+        tokio::fs::rename(&tmp, &path).await?;
+        Ok(ToolOutput::ok(format!("Записано {} байт в {}", content.len(), path.display())))
+    }
+}
+
+pub struct FsList;
+#[async_trait]
+impl Tool for FsList {
+    fn def(&self) -> ToolDef {
+        def(
+            "fs_list",
+            "Показать файлы и каталоги в разрешённом каталоге (до 500 записей).",
+            json!({"type":"object","properties":{
+                "path":{"type":"string","default":"."},
+                "depth":{"type":"integer","default":2}
+            }}),
+            ToolPermission::ReadOnly,
+        )
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let path = resolve_path(ctx, args.get("path").and_then(|v| v.as_str()).unwrap_or("."))?;
+        let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(2).min(5) as usize;
+        let mut out = Vec::new();
+        let mut stack = vec![(path.clone(), 0usize)];
+        while let Some((dir, d)) = stack.pop() {
+            if out.len() >= 500 || d > depth {
+                continue;
+            }
+            let mut rd = match tokio::fs::read_dir(&dir).await {
+                Ok(r) => r,
+                Err(e) => {
+                    out.push(format!("! {}: {}", dir.display(), e));
+                    continue;
+                }
+            };
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                let meta = match entry.metadata().await { Ok(m) => m, Err(_) => continue };
+                let kind = if meta.is_dir() { "dir" } else { "file" };
+                out.push(format!("{kind}\t{}\t{}", meta.len(), entry.path().display()));
+                if meta.is_dir() {
+                    stack.push((entry.path(), d + 1));
+                }
+                if out.len() >= 500 {
+                    break;
+                }
+            }
+        }
+        out.sort();
+        Ok(ToolOutput::ok(out.join("\n")))
+    }
+}
+
+pub struct FsSearch;
+#[async_trait]
+impl Tool for FsSearch {
+    fn def(&self) -> ToolDef {
+        def(
+            "fs_search",
+            "Найти строку в текстовых файлах workspace (без .git, node_modules, target).",
+            json!({"type":"object","properties":{
+                "query":{"type":"string"},
+                "path":{"type":"string","default":"."},
+                "max_results":{"type":"integer","default":80}
+            },"required":["query"]}),
+            ToolPermission::ReadOnly,
+        )
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let query = args.get("query").and_then(|v| v.as_str()).ok_or_else(|| HarnessError::InvalidInput("query is required".into()))?.to_lowercase();
+        let root = resolve_path(ctx, args.get("path").and_then(|v| v.as_str()).unwrap_or("."))?;
+        let max = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(80).min(300) as usize;
+        let mut results = Vec::new();
+        let mut stack = vec![root];
+        let mut files = 0;
+        while let Some(dir) = stack.pop() {
+            if results.len() >= max || files > 2000 {
+                break;
+            }
+            let mut rd = match tokio::fs::read_dir(&dir).await { Ok(r) => r, Err(_) => continue };
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if matches!(name.as_str(), ".git" | "node_modules" | "target" | "dist" | "bin" | "obj" | "__pycache__") {
+                    continue;
+                }
+                let meta = match entry.metadata().await { Ok(m) => m, Err(_) => continue };
+                if meta.is_dir() {
+                    stack.push(entry.path());
+                    continue;
+                }
+                if meta.len() > 2 * 1024 * 1024 {
+                    continue;
+                }
+                files += 1;
+                let Ok(bytes) = tokio::fs::read(entry.path()).await else { continue };
+                if bytes.iter().take(2048).any(|b| *b == 0) {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                for (i, line) in text.lines().enumerate() {
+                    if line.to_lowercase().contains(&query) {
+                        results.push(format!("{}:{}: {}", entry.path().display(), i + 1, line.trim()));
+                        if results.len() >= max {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(ToolOutput::ok(if results.is_empty() { "Совпадений нет.".into() } else { results.join("\n") }))
+    }
+}
+
+pub struct ShellRun;
+#[async_trait]
+impl Tool for ShellRun {
+    fn def(&self) -> ToolDef {
+        def(
+            "shell_run",
+            "Выполнить команду PowerShell в разрешённом каталоге. Требует подтверждения по политике.",
+            json!({"type":"object","properties":{
+                "command":{"type":"string"},
+                "cwd":{"type":"string"},
+                "timeout_secs":{"type":"integer","default":120}
+            },"required":["command"]}),
+            ToolPermission::ApprovalRequired,
+        )
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let command = args.get("command").and_then(|v| v.as_str()).ok_or_else(|| HarnessError::InvalidInput("command is required".into()))?;
+        let cwd = match args.get("cwd").and_then(|v| v.as_str()) {
+            Some(p) => resolve_path(ctx, p)?,
+            None => ctx.workspace.clone(),
+        };
+        if !cwd.is_dir() {
+            return Err(HarnessError::Tool(format!("cwd does not exist: {}", cwd.display())));
+        }
+        let timeout = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(ctx.config.permissions.shell_timeout_secs).min(900);
+        let encoded = {
+            use base64::Engine;
+            let utf16: Vec<u8> = command.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+            base64::engine::general_purpose::STANDARD.encode(utf16)
+        };
+        let mut child = tokio::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded])
+            .current_dir(&cwd)
+            .env("DAVINCI_WORKSPACE", &ctx.workspace)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let pid = child.id();
+        let out = tokio::time::timeout(Duration::from_secs(timeout), child.wait_with_output()).await;
+        let (stdout, stderr, code) = match out {
+            Ok(Ok(o)) => (
+                String::from_utf8_lossy(&o.stdout).to_string(),
+                String::from_utf8_lossy(&o.stderr).to_string(),
+                o.status.code(),
+            ),
+            Ok(Err(e)) => return Err(HarnessError::Tool(e.to_string())),
+            Err(_) => {
+                if let Some(pid) = pid {
+                    let _ = tokio::process::Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output().await;
+                }
+                return Ok(ToolOutput::err(format!("Команда превысила таймаут {timeout} с и была остановлена.")));
+            }
+        };
+        let limit = ctx.config.permissions.max_tool_output_bytes;
+        let body = format!(
+            "EXIT: {}\n--- STDOUT ---\n{}\n--- STDERR ---\n{}",
+            code.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+            truncate(&stdout, limit),
+            truncate(&stderr, limit / 2)
+        );
+        Ok(ToolOutput { content: body, is_error: code != Some(0), data: Some(json!({"exit_code": code})) })
+    }
+}
+
+pub struct HttpFetch;
+#[async_trait]
+impl Tool for HttpFetch {
+    fn def(&self) -> ToolDef {
+        def(
+            "http_fetch",
+            "Выполнить HTTP-запрос и вернуть текст ответа (до 1 МБ). Внешние данные недоверенные.",
+            json!({"type":"object","properties":{
+                "url":{"type":"string"},
+                "method":{"type":"string","enum":["GET","POST"],"default":"GET"},
+                "headers":{"type":"object"},
+                "body":{"type":"string"},
+                "max_bytes":{"type":"integer","default":300000}
+            },"required":["url"]}),
+            ToolPermission::ApprovalRequired,
+        )
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let url = args.get("url").and_then(|v| v.as_str()).ok_or_else(|| HarnessError::InvalidInput("url is required".into()))?;
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(HarnessError::InvalidInput("only http(s) URLs are allowed".into()));
+        }
+        let method = args.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
+        let client = reqwest::Client::builder()
+            .user_agent("DaVinchiDictator/0.1")
+            .timeout(Duration::from_secs(45))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()?;
+        let mut req = if method == "POST" { client.post(url) } else { client.get(url) };
+        if let Some(headers) = args.get("headers").and_then(|v| v.as_object()) {
+            for (k, v) in headers {
+                if let Some(v) = v.as_str() {
+                    req = req.header(k, v);
+                }
+            }
+        }
+        if let Some(body) = args.get("body").and_then(|v| v.as_str()) {
+            req = req.body(body.to_string());
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        let bytes = resp.bytes().await?;
+        let max = args.get("max_bytes").and_then(|v| v.as_u64()).unwrap_or(300_000).min(1_000_000) as usize;
+        let text = String::from_utf8_lossy(&bytes[..bytes.len().min(max)]).to_string();
+        Ok(ToolOutput {
+            content: format!("HTTP {}\nURL: {}\n---\n{}", status, url, text),
+            is_error: !status.is_success(),
+            data: Some(json!({"status": status.as_u16(), "bytes": bytes.len()})),
+        })
+    }
+}
+
+pub struct MemorySearch;
+#[async_trait]
+impl Tool for MemorySearch {
+    fn def(&self) -> ToolDef {
+        def(
+            "memory_search",
+            "Найти релевантные записи долговременной памяти (полнотекстовый + семантический поиск).",
+            json!({"type":"object","properties":{
+                "query":{"type":"string"},
+                "limit":{"type":"integer","default":8}
+            },"required":["query"]}),
+            ToolPermission::ReadOnly,
+        )
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let query = args.get("query").and_then(|v| v.as_str()).ok_or_else(|| HarnessError::InvalidInput("query is required".into()))?;
+        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8).min(30) as usize;
+        let hits = ctx.memory.search(query, limit).await?;
+        if hits.is_empty() {
+            return Ok(ToolOutput::ok("В памяти ничего не найдено."));
+        }
+        let rows: Vec<Value> = hits.iter().map(|m| json!({
+            "id": m.id, "kind": m.kind, "text": m.text, "source": m.source,
+            "trust": m.trust.as_str(), "score": m.score, "updated_at": m.updated_at
+        })).collect();
+        Ok(ToolOutput::ok_json(json!(rows)))
+    }
+}
+
+pub struct MemorySave;
+#[async_trait]
+impl Tool for MemorySave {
+    fn def(&self) -> ToolDef {
+        def(
+            "memory_save",
+            "Сохранить устойчивый факт в долговременную память. Секреты запрещены; по умолчанию trust=candidate.",
+            json!({"type":"object","properties":{
+                "kind":{"type":"string","enum":["profile","preference","person","project","routine","fact","episodic","semantic","procedural","session"]},
+                "text":{"type":"string"},
+                "source":{"type":"string","default":"agent"},
+                "trust":{"type":"string","enum":["candidate","validated"],"default":"candidate"}
+            },"required":["kind","text"]}),
+            ToolPermission::WorkspaceWrite,
+        )
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("fact");
+        let text = args.get("text").and_then(|v| v.as_str()).ok_or_else(|| HarnessError::InvalidInput("text is required".into()))?;
+        let source = args.get("source").and_then(|v| v.as_str()).unwrap_or("agent");
+        let trust = match args.get("trust").and_then(|v| v.as_str()) {
+            Some("validated") => crate::model::TrustLevel::Validated,
+            _ => crate::model::TrustLevel::Candidate,
+        };
+        let rec = ctx.memory.save(kind, text, source, trust)?;
+        Ok(ToolOutput::ok_json(json!({"id": rec.id, "trust": rec.trust.as_str(), "saved": true})))
+    }
+}
+
+pub struct ClipboardRead;
+#[async_trait]
+impl Tool for ClipboardRead {
+    fn def(&self) -> ToolDef {
+        def("clipboard_read", "Прочитать текстовое содержимое буфера обмена.", json!({"type":"object","properties":{}}), ToolPermission::ReadOnly)
+    }
+    async fn execute(&self, _ctx: &ToolContext, _args: Value) -> Result<ToolOutput> {
+        let text = crate::windows::clipboard_read()?;
+        Ok(ToolOutput::ok(text))
+    }
+}
+
+pub struct ClipboardWrite;
+#[async_trait]
+impl Tool for ClipboardWrite {
+    fn def(&self) -> ToolDef {
+        def("clipboard_write", "Записать текст в буфер обмена.", json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}), ToolPermission::ApprovalRequired)
+    }
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let text = args.get("text").and_then(|v| v.as_str()).ok_or_else(|| HarnessError::InvalidInput("text is required".into()))?;
+        crate::windows::clipboard_write(text)?;
+        Ok(ToolOutput::ok(format!("В буфер обмена записано {} символов.", text.chars().count())))
+    }
+}
+
+pub struct Screenshot;
+#[async_trait]
+impl Tool for Screenshot {
+    fn def(&self) -> ToolDef {
+        def("screenshot", "Сделать снимок экрана и сохранить PNG в workspace/screenshots.", json!({"type":"object","properties":{"path":{"type":"string"}}}), ToolPermission::ApprovalRequired)
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let rel = args.get("path").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| {
+            format!("screenshots/screen-{}.png", chrono::Utc::now().format("%Y%m%d-%H%M%S"))
+        });
+        let path = resolve_path(ctx, &rel)?;
+        crate::windows::screenshot(&path).await?;
+        Ok(ToolOutput::ok_json(json!({"path": path, "bytes": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)})))
+    }
+}
+
+pub struct WindowsList;
+#[async_trait]
+impl Tool for WindowsList {
+    fn def(&self) -> ToolDef {
+        def("windows_list", "Список видимых окон Windows (заголовок, hwnd, pid).", json!({"type":"object","properties":{}}), ToolPermission::ReadOnly)
+    }
+    async fn execute(&self, _ctx: &ToolContext, _args: Value) -> Result<ToolOutput> {
+        Ok(ToolOutput::ok_json(json!(crate::windows::list_windows()?)))
+    }
+}
+
+pub struct UiTree;
+#[async_trait]
+impl Tool for UiTree {
+    fn def(&self) -> ToolDef {
+        def("ui_tree", "Дерево UI Automation активного окна (до указанной глубины).", json!({"type":"object","properties":{"max_depth":{"type":"integer","default":3}}}), ToolPermission::ReadOnly)
+    }
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(3).min(8) as u32;
+        Ok(ToolOutput::ok_json(crate::windows::ui_tree(depth).await?))
+    }
+}
+
+pub struct AppOpen;
+#[async_trait]
+impl Tool for AppOpen {
+    fn def(&self) -> ToolDef {
+        def("app_open", "Открыть приложение, документ или URL через оболочку Windows.", json!({"type":"object","properties":{"target":{"type":"string"},"args":{"type":"string"}},"required":["target"]}), ToolPermission::ApprovalRequired)
+    }
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let target = args.get("target").and_then(|v| v.as_str()).ok_or_else(|| HarnessError::InvalidInput("target is required".into()))?;
+        let a = args.get("args").and_then(|v| v.as_str());
+        crate::windows::open_app(target, a).await?;
+        Ok(ToolOutput::ok(format!("Запущено: {target}")))
+    }
+}
+
+pub struct SystemNotify;
+#[async_trait]
+impl Tool for SystemNotify {
+    fn def(&self) -> ToolDef {
+        def("system_notify", "Показать системное уведомление Windows.", json!({"type":"object","properties":{"title":{"type":"string"},"message":{"type":"string"}},"required":["title","message"]}), ToolPermission::ApprovalRequired)
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("DaVinchi Dictator");
+        let message = args.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        ctx.events.publish("system.notify", ctx.task_id.clone(), ctx.session_id.clone(), json!({"title": title, "message": message}));
+        crate::windows::notify(title, message).await?;
+        Ok(ToolOutput::ok("Уведомление отправлено."))
+    }
+}
+
+pub struct SystemInfo;
+#[async_trait]
+impl Tool for SystemInfo {
+    fn def(&self) -> ToolDef {
+        def("system_info", "Сведения о Windows, CPU, RAM и GPU (nvidia-smi).", json!({"type":"object","properties":{}}), ToolPermission::ReadOnly)
+    }
+    async fn execute(&self, _ctx: &ToolContext, _args: Value) -> Result<ToolOutput> {
+        let info = json!({
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "cpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+            "memory": crate::windows::memory_status().await,
+            "gpu": crate::windows::gpu_status().await,
+            "version": crate::VERSION,
+        });
+        Ok(ToolOutput::ok_json(info))
+    }
+}
+
+pub struct Delegate;
+#[async_trait]
+impl Tool for Delegate {
+    fn def(&self) -> ToolDef {
+        def(
+            "delegate",
+            "Делегировать независимую подзадачу профильному агенту. Родитель сохраняет контроль; права ребёнка не шире родителя.",
+            json!({"type":"object","properties":{
+                "agent_id":{"type":"string","enum":["planner","developer","researcher","reviewer","memory","worker"]},
+                "goal":{"type":"string"},
+                "max_iterations":{"type":"integer"}
+            },"required":["agent_id","goal"]}),
+            ToolPermission::ReadOnly,
+        )
+    }
+    async fn execute(&self, _ctx: &ToolContext, _args: Value) -> Result<ToolOutput> {
+        Err(HarnessError::Tool("delegate is executed by the orchestrator runtime".into()))
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        s.into()
+    } else {
+        let mut end = max;
+        while !s.is_char_boundary(end) && end > 0 {
+            end -= 1;
+        }
+        format!("{}…[обрезано {} байт]", &s[..end], s.len() - end)
+    }
+}
+
+#[allow(dead_code)]
+fn hash(s: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    format!("{:x}", h.finalize())
+}
