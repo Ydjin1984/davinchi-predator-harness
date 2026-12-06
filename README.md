@@ -50,6 +50,17 @@ Copy-Item target/release/davinci.exe dist/DaVinchi-Dictator/
 
 GUI сам поднимет runtime. Конфигурация: `%LOCALAPPDATA%\davinchi\DaVinchiDictator\data\config.json`. Подробности — [docs/BUILD.md](docs/BUILD.md).
 
+## Linux
+
+Собран Debian-пакет для x86-64 (Ubuntu/Debian, X11):
+
+```bash
+sudo dpkg -i DaVinchi-Predator-Harness-linux-x64.deb
+davinchi-predator
+```
+
+В Linux-сборке работают чат, провайдеры, память, MCP, задачи, метрики и Debug. Windows-специфичные инструменты (PowerShell, UI Automation, screenshot, clipboard) возвращают ошибку; push-to-talk отключён. Данные лежат в `~/.local/share/davinchi/DaVinchiDictator`.
+
 ## Локальная модель
 
 По умолчанию: `http://127.0.0.1:8091/v1`, модель `Kibborg_Flash_v5.7`, окно 262144. Порт 8083 — keyed proxy (401 без ключа), 8091 — локальный ingress. Сервер Kibborg не изменяется.

@@ -61,6 +61,7 @@ public partial class MainWindow : Window
         DebugLog.Init(logDir);
         DebugLog.Write("INFO", "MainWindow constructing");
         InitializeComponent();
+        Icon = new WindowIcon(Avalonia.Platform.AssetLoader.Open(new Uri("avares://DaVinchi.Desktop/Assets/app.ico")));
         var assembly = typeof(MainWindow).Assembly;
         var version = assembly.GetName().Version?.ToString(3) ?? "0.1.0";
         var buildTime = string.IsNullOrEmpty(assembly.Location) || !File.Exists(assembly.Location)
@@ -140,6 +141,7 @@ public partial class MainWindow : Window
 
     private void InitializePushToTalk()
     {
+        if (!OperatingSystem.IsWindows()) return;
         _hotkeyTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(70) };
         _hotkeyTimer.Tick += async (_, _) =>
         {

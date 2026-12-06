@@ -273,22 +273,8 @@ impl Tool for ShellRun {
             return Err(HarnessError::Tool(format!("cwd does not exist: {}", cwd.display())));
         }
         let timeout = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(ctx.config.permissions.shell_timeout_secs).min(900);
-        // Windows PowerShell otherwise writes redirected output in the active
-        // OEM code page; Russian service names then become U+FFFD. Force UTF-8
-        // and suppress CLIXML progress records on stderr.
-        let wrapped = format!("{PS_PREAMBLE}{command}");
-        let encoded = {
-            use base64::Engine;
-            let utf16: Vec<u8> = wrapped.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-            base64::engine::general_purpose::STANDARD.encode(utf16)
-        };
-        let mut child = tokio::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-EncodedCommand", &encoded])
-            .current_dir(&cwd)
-            .env("DAVINCI_WORKSPACE", &ctx.workspace)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
+        let mut child = build_shell_command(command, &cwd, &ctx.workspace).spawn()?;
+        #[cfg(windows)]
         let pid = child.id();
         let out = tokio::time::timeout(Duration::from_secs(timeout), child.wait_with_output()).await;
         let (stdout, stderr, code) = match out {
@@ -306,8 +292,12 @@ impl Tool for ShellRun {
             }
             Ok(Err(e)) => return Err(HarnessError::Tool(e.to_string())),
             Err(_) => {
+                #[cfg(windows)]
                 if let Some(pid) = pid {
-                    let _ = tokio::process::Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output().await;
+                    let _ = tokio::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .output()
+                        .await;
                 }
                 return Ok(ToolOutput::err(format!("Команда превысила таймаут {timeout} с и была остановлена.")));
             }
@@ -321,6 +311,49 @@ impl Tool for ShellRun {
         );
         Ok(ToolOutput { content: body, is_error: code != Some(0), data: Some(json!({"exit_code": code})) })
     }
+}
+
+#[cfg(windows)]
+fn build_shell_command(command: &str, cwd: &Path, workspace: &Path) -> tokio::process::Command {
+    // Windows PowerShell otherwise writes redirected output in the active OEM
+    // code page; Russian service names then become U+FFFD. Force UTF-8 and
+    // suppress CLIXML progress records on stderr.
+    let wrapped = format!("{PS_PREAMBLE}{command}");
+    let encoded = {
+        use base64::Engine;
+        let utf16: Vec<u8> = wrapped.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        base64::engine::general_purpose::STANDARD.encode(utf16)
+    };
+    let mut cmd = tokio::process::Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-OutputFormat",
+        "Text",
+        "-EncodedCommand",
+        &encoded,
+    ])
+    .current_dir(cwd)
+    .env("DAVINCI_WORKSPACE", workspace)
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+    cmd
+}
+
+#[cfg(not(windows))]
+fn build_shell_command(command: &str, cwd: &Path, workspace: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .env("DAVINCI_WORKSPACE", workspace)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    cmd
 }
 
 pub struct HttpFetch;

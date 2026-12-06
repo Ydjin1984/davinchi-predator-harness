@@ -17,6 +17,7 @@ OutputBaseFilename=DaVinchi-Predator-Harness-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\desktop\DaVinchi.Desktop\Assets\app.ico
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 

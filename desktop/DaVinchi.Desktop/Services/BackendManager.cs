@@ -143,16 +143,18 @@ public sealed class BackendManager
         var env = Environment.GetEnvironmentVariable("DAVINCI_BIN");
         if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
         var candidates = new List<string>();
+        var exeName = OperatingSystem.IsWindows() ? "davinci.exe" : "davinci";
         var baseDir = AppContext.BaseDirectory;
-        candidates.Add(Path.Combine(baseDir, "davinci.exe"));
+        candidates.Add(Path.Combine(baseDir, exeName));
         var dir = new DirectoryInfo(baseDir);
         for (var i = 0; i < 8 && dir != null; i++)
         {
-            candidates.Add(Path.Combine(dir.FullName, "target", "release", "davinci.exe"));
-            candidates.Add(Path.Combine(dir.FullName, "target", "debug", "davinci.exe"));
+            candidates.Add(Path.Combine(dir.FullName, "target", "release", exeName));
+            candidates.Add(Path.Combine(dir.FullName, "target", "debug", exeName));
             dir = dir.Parent;
         }
-        candidates.Add(@"E:\Dictator\DaVinchi-Dictator\target\release\davinci.exe");
+        if (OperatingSystem.IsWindows())
+            candidates.Add(@"E:\Dictator\DaVinchi-Dictator\target\release\davinci.exe");
         return candidates.FirstOrDefault(File.Exists);
     }
 
