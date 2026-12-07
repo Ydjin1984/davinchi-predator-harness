@@ -62,6 +62,8 @@ public partial class MainWindow : Window
     private bool _fullFsAccess;
     private bool _suppressFullFsToggle;
     private bool _sidebarCollapsed;
+    // Session delete buttons waiting for the second click.
+    private readonly Dictionary<Button, DispatcherTimer> _deleteConfirm = new();
     private readonly List<string> _transcript = new();
 
     // Sections: a single settings menu replaces the old button grid in the
@@ -549,19 +551,65 @@ public partial class MainWindow : Window
             if (arr.ValueKind != JsonValueKind.Array) return;
             foreach (var s in arr.EnumerateArray())
             {
-                var item = new ListBoxItem
+                var sessionId = S(s, "id");
+                var sessionTitle = S(s, "title", "Без названия");
+                var text = new StackPanel
                 {
-                    Tag = S(s, "id"),
-                    Content = new StackPanel
+                    Spacing = 2,
+                    Children =
                     {
-                        Spacing = 2,
-                        Children =
-                        {
-                            new TextBlock { Text = S(s, "title", "Без названия"), FontSize = 12, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis },
-                            new TextBlock { Text = Shorten(S(s, "updated_at", "").Replace("T", " "), 19), FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
-                        }
+                        new TextBlock { Text = sessionTitle, FontSize = 12, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis },
+                        new TextBlock { Text = Shorten(S(s, "updated_at", "").Replace("T", " "), 19), FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
                     }
                 };
+                var delete = new Button
+                {
+                    Content = "✕",
+                    Width = 22,
+                    Height = 22,
+                    Padding = new Thickness(0),
+                    FontSize = 11,
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    Foreground = Brush.Parse("#7F8EA3"),
+                    VerticalAlignment = VerticalAlignment.Top,
+                    HorizontalContentAlignment = HorizontalAlignment.Center,
+                };
+                ToolTip.SetTip(delete, "Удалить сессию");
+                delete.Click += async (_, e) =>
+                {
+                    e.Handled = true;
+                    if (_deleteConfirm.TryGetValue(delete, out var timer))
+                    {
+                        // Second click within the window: the user really means it.
+                        timer.Stop();
+                        _deleteConfirm.Remove(delete);
+                        await DeleteSessionAsync(sessionId, sessionTitle);
+                        return;
+                    }
+                    // First click arms the button: no modal dialog, one more
+                    // click confirms, and the arm expires on its own.
+                    delete.Content = "!";
+                    delete.Foreground = Brush.Parse("#F87171");
+                    ToolTip.SetTip(delete, "Нажмите ещё раз, чтобы удалить сессию");
+                    var armed = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+                    armed.Tick += (_, _) =>
+                    {
+                        armed.Stop();
+                        _deleteConfirm.Remove(delete);
+                        delete.Content = "✕";
+                        delete.Foreground = Brush.Parse("#7F8EA3");
+                        ToolTip.SetTip(delete, "Удалить сессию");
+                    };
+                    _deleteConfirm[delete] = armed;
+                    armed.Start();
+                    SetStatus($"Нажмите «!» ещё раз, чтобы удалить «{Shorten(sessionTitle, 60)}».");
+                };
+                var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+                row.Children.Add(text);
+                Grid.SetColumn(delete, 1);
+                row.Children.Add(delete);
+                var item = new ListBoxItem { Tag = sessionId, Content = row };
                 SessionsList.Items.Add(item);
             }
 
@@ -592,6 +640,37 @@ public partial class MainWindow : Window
         }
         if (autoOpen != null)
             await OpenSessionAsync(autoOpen);
+    }
+
+    /// <summary>
+    /// Deletes one session after a confirmation: messages, tasks and
+    /// attachments go with it, so this is never a silent action.
+    /// </summary>
+    private async Task DeleteSessionAsync(string id, string title)
+    {
+        DebugLog.Write("INFO", $"Delete session requested: {id}");
+        if (_api == null) return;
+        try
+        {
+            await _api.DeleteAsync($"/api/sessions/{id}");
+            if (_sessionId == id)
+            {
+                _sessionId = null;
+                _taskId = null;
+                _draftChat = true;
+                MessagesPanel.Children.Clear();
+                ChatTitle.Text = "Новый диалог";
+                ClearToolState();
+                SetTaskStatus("IDLE");
+            }
+            await LoadSessionsAsync();
+            SetStatus("Сессия удалена.");
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("ERROR", "delete session failed", ex);
+            SetStatus("Удаление сессии: " + ex.Message);
+        }
     }
 
     private async void OnSessionSelected(object? sender, SelectionChangedEventArgs e)
