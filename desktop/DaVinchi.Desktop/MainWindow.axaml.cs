@@ -88,7 +88,8 @@ public partial class MainWindow : Window
     // Action feed: one card per tool call plus short notes for task boundaries.
     private readonly List<ActionCard> _actions = new();
     private readonly Dictionary<string, ActionCard> _actionCards = new();
-    private readonly HashSet<string> _usedSkills = new();
+    // Used skills in use order: the newest one is shown first and highlighted.
+    private readonly List<string> _usedSkills = new();
     private readonly List<string> _availableSkills = new();
     private bool _replayingActions;
     private (long Input, long Output) _lastUsage;
@@ -1947,34 +1948,63 @@ public partial class MainWindow : Window
         {
             using var doc = JsonDocument.Parse(argsJson);
             var name = S(doc.RootElement, "name");
-            if (!string.IsNullOrWhiteSpace(name) && _usedSkills.Add(name.Trim()))
-                RenderSkillChips();
+            if (!string.IsNullOrWhiteSpace(name)) MarkSkillUsed(name);
         }
         catch { }
+    }
+
+    /// <summary>Moves a skill to the top of the panel and marks it as in use.</summary>
+    private void MarkSkillUsed(string name)
+    {
+        name = name.Trim();
+        if (string.IsNullOrEmpty(name)) return;
+        _usedSkills.RemoveAll(s => string.Equals(s, name, StringComparison.OrdinalIgnoreCase));
+        _usedSkills.Insert(0, name);
+        RenderSkillChips();
     }
 
     private void RenderSkillChips()
     {
         SkillChips.Children.Clear();
-        var names = new List<string>(_availableSkills);
-        foreach (var used in _usedSkills)
-            if (!names.Contains(used, StringComparer.OrdinalIgnoreCase)) names.Add(used);
+        const int limit = 60;
 
-        foreach (var name in names)
+        // Used skills first, newest on top, green and checked; then the rest of
+        // the catalogue up to a readable limit.
+        foreach (var name in _usedSkills)
         {
-            var used = _usedSkills.Contains(name);
-            var chip = new Border { Classes = { "chip" } };
-            if (used) chip.Classes.Add("used");
+            var chip = new Border { Classes = { "chip", "used" }, Margin = new Thickness(0, 0, 4, 4) };
             chip.Child = new TextBlock
             {
-                Text = name,
+                Text = "✓ " + name,
                 FontSize = 10,
-                Foreground = used ? Brush.Parse("#6EE7B7") : Brush.Parse("#8D97AA")
+                FontWeight = FontWeight.SemiBold,
+                Foreground = Brush.Parse("#6EE7B7")
             };
+            ToolTip.SetTip(chip, "Используется в этом диалоге");
             SkillChips.Children.Add(chip);
         }
-        if (names.Count == 0)
+
+        var shown = _usedSkills.Count;
+        foreach (var name in _availableSkills)
+        {
+            if (shown >= limit) break;
+            if (_usedSkills.Contains(name, StringComparer.OrdinalIgnoreCase)) continue;
+            var chip = new Border { Classes = { "chip" }, Margin = new Thickness(0, 0, 4, 4) };
+            chip.Child = new TextBlock { Text = name, FontSize = 10, Foreground = Brush.Parse("#8D97AA") };
+            SkillChips.Children.Add(chip);
+            shown++;
+        }
+
+        var hidden = _availableSkills.Count + _usedSkills.Count - shown;
+        if (hidden > 0)
+        {
+            var more = new Border { Classes = { "chip" } };
+            more.Child = new TextBlock { Text = $"+{hidden} ещё", FontSize = 10, Foreground = Brush.Parse("#667085") };
+            SkillChips.Children.Add(more);
+        }
+        if (shown == 0 && hidden <= 0)
             SkillChips.Children.Add(new TextBlock { Text = "нет данных", FontSize = 10, Classes = { "muted" } });
+
         SkillSummaryText.Text = _availableSkills.Count > 0
             ? $"{_usedSkills.Count} из {_availableSkills.Count}"
             : $"{_usedSkills.Count}";
