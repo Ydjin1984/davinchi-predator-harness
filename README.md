@@ -2,6 +2,9 @@
 
 **Native Windows/Linux AI Harness** — самостоятельный агентный runtime с чатом, инструментами, памятью, MCP, голосом и локальным API. Rust core + Avalonia UI. Без Telegram и macOS.
 
+[![CI](https://github.com/Ydjin1984/davinchi-predator-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/Ydjin1984/davinchi-predator-harness/actions/workflows/ci.yml)
+[![Release](https://github.com/Ydjin1984/davinchi-predator-harness/actions/workflows/release.yml/badge.svg)](https://github.com/Ydjin1984/davinchi-predator-harness/actions/workflows/release.yml)
+
 ![Главное окно](docs/screenshots/main-window.png)
 
 ## Что это
@@ -51,19 +54,22 @@ flowchart LR
 | Windows portable | `DaVinchi-Predator-Harness-portable.zip` |
 | Ubuntu / Debian x86-64 | `DaVinchi-Predator-Harness-linux-x64.deb` |
 
+Артефакты собираются на GitHub Actions при пуше тега `v*` и публикуются вместе с `SHA256SUMS.txt` — вручную ничего собирать и загружать не нужно. Как выпустить версию — [docs/RELEASING.md](docs/RELEASING.md).
+
 ## Быстрый старт
 
 ```powershell
-cd E:\Dictator\DaVinchi-Dictator
+git clone https://github.com/Ydjin1984/davinchi-predator-harness
+cd davinchi-predator-harness
 cargo build --release -p davinci-cli
 dotnet publish desktop/DaVinchi.Desktop/DaVinchi.Desktop.csproj -c Release -r win-x64 --self-contained true -o dist/DaVinchi-Dictator
 Copy-Item target/release/davinci.exe dist/DaVinchi-Dictator/
 .\dist\DaVinchi-Dictator\DaVinchi.Desktop.exe
-# или установщик:
-.\dist\DaVinchi-Predator-Harness-Setup.exe
+# или собрать всё сразу (zip, установщик, SHA256SUMS.txt):
+.\scripts\package.ps1
 ```
 
-GUI сам поднимет runtime. Конфигурация: `%LOCALAPPDATA%\davinchi\DaVinchiDictator\data\config.json`. Подробности — [docs/BUILD.md](docs/BUILD.md).
+GUI сам поднимет runtime. Конфигурация: `%LOCALAPPDATA%\davinchi\DaVinchiDictator\data\config.json`. Подробности — [docs/BUILD.md](docs/BUILD.md), выпуск версий — [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Рабочая папка и доступ к диску
 
@@ -132,10 +138,10 @@ ui_find { "title": "Notepad", "name": "Сохранить" }  # проверит
 ## Проверки
 
 ```powershell
-cargo test -p davinci-core
+cargo test --workspace
 ```
 
-20 unit + 7 integration тестов. Реальный чат с Kibborg, русский Whisper и GUI проверены вручную. См. [docs/TEST_REPORT.md](docs/TEST_REPORT.md) и [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+44 теста ядра (31 unit + 13 интеграционных: агентный цикл, MCP stdio, MCP HTTP/SSE) и 6 тестов CLI — всего 50. То же самое гоняет CI на Windows и Linux при каждом пуше. Реальный чат с Kibborg, русский Whisper и GUI проверены вручную. См. [docs/TEST_REPORT.md](docs/TEST_REPORT.md) и [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Статус
 
@@ -146,9 +152,11 @@ cargo test -p davinci-core
 - [x] Копирование сообщений и всего диалога
 - [x] Debug-кнопка, live-журнал и файловые логи backend/UI
 - [x] Локальный Kibborg, русский STT
-- [ ] Release installer + подпись
+- [x] Release installer, portable zip и Debian-пакет
+- [x] Сборка релизов и публикация в GitHub Releases одной командой (`git push --follow-tags`)
+- [x] Автотест MCP SSE
+- [ ] Подпись кода и установщика
 - [ ] Полная RU/EN-локализация всех строк
-- [ ] Автотест MCP SSE
 
 Подробно: [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md).
 
@@ -160,6 +168,7 @@ cargo test -p davinci-core
 | [ARCHITECTURE](docs/ARCHITECTURE.md) | модули, цикл, безопасность |
 | [PORTING_MAP](docs/PORTING_MAP.md) | соответствие функций |
 | [BUILD](docs/BUILD.md) | сборка и запуск |
+| [RELEASING](docs/RELEASING.md) | выпуск версии: bump, тег, CI, ассеты релиза |
 | [TEST_REPORT](docs/TEST_REPORT.md) | фактические тесты |
 | [CODE_REVIEW](docs/CODE_REVIEW.md) | полное вертикальное и горизонтальное ревью, реестр находок |
 | [BENCHMARKS](docs/BENCHMARKS.md) | замеры |

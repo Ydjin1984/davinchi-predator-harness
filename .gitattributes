@@ -1,0 +1,6 @@
+# Shell scripts and CI workflows must reach Linux with LF endings.
+# Windows checkouts otherwise get CRLF (core.autocrlf=true) and `bash` fails on
+# "\r: command not found". Everything else keeps the repository default.
+*.sh  text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf

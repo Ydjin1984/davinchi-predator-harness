@@ -1,0 +1,207 @@
+name: Release
+
+# Builds the shipped artifacts on GitHub and publishes them to Releases.
+#
+#   git tag -a v0.5.0 -m "0.5.0" && git push origin v0.5.0
+#
+# A tag push is the normal path. workflow_dispatch is the same pipeline run by
+# hand (useful to rebuild assets without moving the tag).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to build (for example v0.5.0). Leave empty to use the selected ref.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TAGNAME: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  windows:
+    name: Windows artifacts
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 1
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+
+      - name: Build the Rust runtime
+        run: cargo build --release -p davinci-cli
+
+      - name: Publish the Avalonia GUI
+        run: >
+          dotnet publish desktop/DaVinchi.Desktop/DaVinchi.Desktop.csproj
+          -c Release -r win-x64 --self-contained true
+          -p:PublishSingleFile=false -o dist/DaVinchi-Dictator
+
+      - name: Put the runtime next to the GUI
+        run: Copy-Item target/release/davinci.exe dist/DaVinchi-Dictator/davinci.exe -Force
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      # The script reads the version from Cargo.toml, compiles the installer
+      # with /DAppVersion and writes SHA256SUMS.txt.
+      - name: Package portable zip and installer
+        run: ./scripts/package.ps1 -SkipBuild
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          if-no-files-found: error
+          path: |
+            dist/DaVinchi-Predator-Harness-Setup.exe
+            dist/DaVinchi-Predator-Harness-portable.zip
+            dist/SHA256SUMS.txt
+
+  linux:
+    name: Linux artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 1
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev pkg-config imagemagick dpkg
+
+      - name: Build the Rust runtime
+        run: cargo build --release -p davinci-cli
+
+      - name: Publish the Avalonia GUI for linux-x64
+        run: |
+          dotnet publish desktop/DaVinchi.Desktop/DaVinchi.Desktop.csproj \
+            -c Release -r linux-x64 --self-contained true \
+            -p:PublishSingleFile=false -o dist/DaVinchi-Dictator
+
+      - name: Build the .deb
+        run: bash scripts/package-linux.sh --version "${TAGNAME#v}" --out dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          if-no-files-found: error
+          path: |
+            dist/DaVinchi-Predator-Harness-linux-x64.deb
+            dist/*.deb
+
+  publish:
+    name: Publish release
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Regenerate checksums over the final asset set
+        run: |
+          cd dist
+          ls -l
+          shopt -s nullglob
+          files=( *.exe *.zip *.deb )
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::no release artifacts were downloaded"
+            exit 1
+          fi
+          # One list for every platform: the Windows job only knows its own files.
+          sha256sum "${files[@]}" | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Compose the release body
+        run: |
+          set -euo pipefail
+          VERSION="${TAGNAME#v}"
+          case "$TAGNAME" in
+            v[0-9]*) ;;
+            *) echo "::error::'$TAGNAME' is not a version tag (expected vX.Y.Z)"; exit 1 ;;
+          esac
+          echo "version: $VERSION"
+          awk -v heading="## [$VERSION]" '
+            index($0, heading) == 1 { inside = 1 }
+            inside && /^## \[/ && index($0, heading) != 1 { exit }
+            inside { print }
+          ' CHANGELOG.md > raw.md
+          # Strip trailing blank lines so the appended table stays tight.
+          printf '%s\n' "$(cat raw.md)" > body.md
+          if [ ! -s body.md ]; then
+            printf '## DaVinchi Predator Harness %s\n\nSee CHANGELOG.md for details.\n' "$VERSION" > body.md
+          fi
+          cat >> body.md <<'EOF'
+
+          ## Установка
+
+          | Платформа | Файл |
+          |---|---|
+          | Windows 10/11 x64 | `DaVinchi-Predator-Harness-Setup.exe` |
+          | Windows portable | `DaVinchi-Predator-Harness-portable.zip` |
+          | Ubuntu / Debian x86-64 | `DaVinchi-Predator-Harness-linux-x64.deb` |
+
+          Контрольные суммы — в `SHA256SUMS.txt`.
+
+          ```bash
+          sudo dpkg -i DaVinchi-Predator-Harness-linux-x64.deb   # Linux
+          ```
+          EOF
+          echo '--- body ---'
+          cat body.md
+
+      - name: Publish to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAGNAME }}
+          name: DaVinchi Predator Harness ${{ env.TAGNAME }}
+          body_path: body.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/DaVinchi-Predator-Harness-Setup.exe
+            dist/DaVinchi-Predator-Harness-portable.zip
+            dist/DaVinchi-Predator-Harness-linux-x64.deb
+            dist/SHA256SUMS.txt

@@ -1,0 +1,75 @@
+name: CI
+
+# Runs on every push to master and on every pull request. The release workflow
+# is separate: it builds the shipped artifacts and publishes them.
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # cpal/alsa-sys needs the ALSA development headers to build on Linux.
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-${{ matrix.os }}
+
+      - name: Build
+        run: cargo build --workspace --all-targets
+
+      # Split per binary on purpose: a failing step name pinpoints the test
+      # target, which is what you need when the log is not at hand.
+      - name: Unit tests
+        run: cargo test -p davinci-core --lib
+      - name: Agent loop tests
+        run: cargo test -p davinci-core --test agent_loop
+      - name: MCP stdio tests
+        run: cargo test -p davinci-core --test mcp_stdio
+      - name: MCP HTTP tests
+        run: cargo test -p davinci-core --test mcp_http
+      - name: CLI tests
+        run: cargo test -p davinci-cli
+
+      - name: Clippy (advisory)
+        # The workspace still carries style-level clippy warnings; this step
+        # reports them without blocking a build.
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets
+
+  desktop:
+    name: GUI build (windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build the Avalonia GUI
+        run: dotnet build desktop/DaVinchi.Desktop/DaVinchi.Desktop.csproj -c Release

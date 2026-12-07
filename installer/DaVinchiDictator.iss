@@ -1,7 +1,12 @@
 ; Inno Setup 6 script. Build dist first: scripts\build.ps1
 ; Compile: iscc installer\DaVinchiDictator.iss
+;   or   : iscc /DAppVersion=0.5.0 installer\DaVinchiDictator.iss
+; CI passes /DAppVersion from Cargo.toml so the installer version cannot drift
+; from the crate version; the literal below is the fallback for a manual build.
+#ifndef AppVersion
+#define AppVersion "0.5.0"
+#endif
 #define AppName "DaVinchi Predator Harness"
-#define AppVersion "0.4.2"
 #define AppPublisher "DaVinchi Predator Harness contributors"
 #define AppExe "DaVinchi.Desktop.exe"
 

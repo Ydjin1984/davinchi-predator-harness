@@ -31,7 +31,8 @@ WSL2, Docker, Hyper-V не требуются.
 ## 3. Сборка core
 
 ```powershell
-cd E:\Dictator\DaVinchi-Dictator
+git clone https://github.com/Ydjin1984/davinchi-predator-harness
+cd davinchi-predator-harness
 cargo build --release -p davinci-cli
 .\target\release\davinci.exe --version
 ```
@@ -104,8 +105,9 @@ GUI запускает `davinci.exe serve` и ждёт `/api/health`. Конфи
 ## 7. Whisper
 
 ```powershell
-$bin = "C:\Users\lex66\dsh-plugins\plugins\whisper-gpu\vendor\bin"
-$model = "C:\Users\lex66\.dsh\speech-to-text\whisper\ggml-large-v3-turbo-q5_0.bin"
+# Подставьте свой путь к сборке whisper.cpp (нужен whisper-server.exe из примеров).
+$bin = "C:\tools\whisper.cpp\build\bin"
+$model = "C:\tools\whisper.cpp\models\ggml-large-v3-turbo-q5_0.bin"
 Start-Process "$bin\whisper-server.exe" -WorkingDirectory $bin -ArgumentList @(
   "-m", $model, "--host", "127.0.0.1", "--port", "8084", "-l", "ru"
 )
@@ -122,12 +124,31 @@ curl.exe -X POST http://127.0.0.1:8084/inference -F "file=@sample.wav" -F "langu
 ## 8. Тесты
 
 ```powershell
-cargo test -p davinci-core
+cargo test --workspace          # 50 тестов: 44 ядра + 6 CLI
 cargo test -p davinci-core --test agent_loop
 cargo test -p davinci-core --test mcp_stdio
 cargo test -p davinci-core --test mcp_http
 dotnet build desktop/DaVinchi.Desktop/DaVinchi.Desktop.csproj
 ```
+
+Те же команды выполняет CI (`.github/workflows/ci.yml`) на Windows и Linux.
+
+## 8a. Упаковка артефактов
+
+```powershell
+.\scripts\package.ps1           # portable zip + Setup.exe + SHA256SUMS.txt
+.\scripts\package.ps1 -NoInstaller   # если Inno Setup не установлен
+```
+
+```bash
+# Linux: нужны собранный runtime и опубликованный GUI под linux-x64
+cargo build --release -p davinci-cli
+dotnet publish desktop/DaVinchi.Desktop/DaVinchi.Desktop.csproj \
+  -c Release -r linux-x64 --self-contained true -o dist/DaVinchi-Dictator
+bash scripts/package-linux.sh --out dist
+```
+
+Обе команды читают версию из `Cargo.toml`, поэтому номер в пакете не расходится с номером в коде. Полный цикл выпуска — [RELEASING.md](RELEASING.md).
 
 ## 9. Переменные окружения
 
