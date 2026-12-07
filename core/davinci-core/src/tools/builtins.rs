@@ -1083,9 +1083,12 @@ mod batch_tests {
 
     fn ctx() -> ToolContext {
         let store = Store::open_in_memory().unwrap();
-        let cfg = AppConfig::default();
+        let mut cfg = AppConfig::default();
+        let workspace = std::env::temp_dir();
+        cfg.workspace_root = workspace.to_string_lossy().to_string();
+        cfg.permissions.allowed_roots = vec![cfg.workspace_root.clone()];
         ToolContext {
-            workspace: std::env::temp_dir(),
+            workspace,
             config: cfg.clone(),
             task_id: None,
             agent_id: None,
@@ -1106,7 +1109,7 @@ mod batch_tests {
             .execute(
                 &c,
                 json!({"calls":[
-                    {"name":"system_info","arguments":{}},
+                    {"name":"fs_list","arguments":{"path": std::env::temp_dir().to_string_lossy()}},
                     {"name":"skill_list","arguments":{}}
                 ]}),
             )
