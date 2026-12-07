@@ -289,9 +289,46 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// These cases run on Windows and on Linux, so the allowed root and the
+    /// paths around it are written per platform: a `C:\work` root is just a
+    /// relative filename on Unix and would silently change what is tested.
+    #[cfg(windows)]
+    const ROOT: &str = "C:\\work";
+    #[cfg(not(windows))]
+    const ROOT: &str = "/work";
+
+    #[cfg(windows)]
+    fn path_in_root(name: &str) -> String {
+        format!("{ROOT}\\{name}")
+    }
+    #[cfg(not(windows))]
+    fn path_in_root(name: &str) -> String {
+        format!("{ROOT}/{name}")
+    }
+
+    /// An absolute path that is outside `ROOT`.
+    #[cfg(windows)]
+    fn path_outside_root() -> String {
+        "C:\\Windows\\win.ini".to_string()
+    }
+    #[cfg(not(windows))]
+    fn path_outside_root() -> String {
+        "/etc/passwd".to_string()
+    }
+
+    /// Starts with `ROOT` and climbs out of it with `..`.
+    #[cfg(windows)]
+    fn path_escaping_root() -> String {
+        format!("{ROOT}\\..\\Windows\\win.ini")
+    }
+    #[cfg(not(windows))]
+    fn path_escaping_root() -> String {
+        format!("{ROOT}/../etc/passwd")
+    }
+
     fn manager() -> PermissionManager {
         PermissionManager::new(PermissionsConfig {
-            allowed_roots: vec!["C:\\work".into()],
+            allowed_roots: vec![ROOT.into()],
             require_approval_for_writes: true,
             ..Default::default()
         })
@@ -300,7 +337,7 @@ mod tests {
     #[tokio::test]
     async fn denies_path_escape() {
         let m = manager();
-        let c = m.check("fs_read", ToolPermission::ReadOnly, &json!({"path":"C:\\work\\..\\Windows\\win.ini"})).await.unwrap();
+        let c = m.check("fs_read", ToolPermission::ReadOnly, &json!({"path": path_escaping_root()})).await.unwrap();
         assert_eq!(c.decision, Decision::Deny);
     }
 
@@ -323,13 +360,9 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn unix_paths_are_case_sensitive() {
-        let m = PermissionManager::new(PermissionsConfig {
-            allowed_roots: vec!["/work".into()],
-            require_approval_for_writes: true,
-            ..Default::default()
-        });
+        let m = manager();
         let inside = m
-            .check("fs_read", ToolPermission::ReadOnly, &json!({"path":"/work/a.txt"}))
+            .check("fs_read", ToolPermission::ReadOnly, &json!({"path": path_in_root("a.txt")}))
             .await
             .unwrap();
         assert_ne!(inside.decision, Decision::Deny, "/work/a.txt is inside /work");
@@ -377,19 +410,19 @@ mod tests {
     #[tokio::test]
     async fn asks_for_write() {
         let m = manager();
-        let c = m.check("fs_write", ToolPermission::WorkspaceWrite, &json!({"path":"C:\\work\\a.txt"})).await.unwrap();
+        let c = m.check("fs_write", ToolPermission::WorkspaceWrite, &json!({"path": path_in_root("a.txt")})).await.unwrap();
         assert_eq!(c.decision, Decision::Ask);
     }
 
     #[tokio::test]
     async fn full_fs_access_lifts_root_check_only() {
         let m = PermissionManager::new(PermissionsConfig {
-            allowed_roots: vec!["C:\\work".into()],
+            allowed_roots: vec![ROOT.into()],
             full_fs_access: true,
             ..Default::default()
         });
         let read = m
-            .check("fs_read", ToolPermission::ReadOnly, &json!({"path":"D:\\other\\a.txt"}))
+            .check("fs_read", ToolPermission::ReadOnly, &json!({"path": path_outside_root()}))
             .await
             .unwrap();
         assert_eq!(read.decision, Decision::Allow);
@@ -412,18 +445,18 @@ mod tests {
     #[tokio::test]
     async fn auto_approve_skips_ask_but_keeps_hard_denials() {
         let m = PermissionManager::new(PermissionsConfig {
-            allowed_roots: vec!["C:\\work".into()],
+            allowed_roots: vec![ROOT.into()],
             auto_approve_tools: true,
             ..Default::default()
         });
         let write = m
-            .check("fs_write", ToolPermission::WorkspaceWrite, &json!({"path":"C:\\work\\a.txt"}))
+            .check("fs_write", ToolPermission::WorkspaceWrite, &json!({"path": path_in_root("a.txt")}))
             .await
             .unwrap();
         assert_eq!(write.decision, Decision::Allow);
 
         let escape = m
-            .check("fs_write", ToolPermission::WorkspaceWrite, &json!({"path":"C:\\Windows\\win.ini"}))
+            .check("fs_write", ToolPermission::WorkspaceWrite, &json!({"path": path_outside_root()}))
             .await
             .unwrap();
         assert_eq!(escape.decision, Decision::Deny);
