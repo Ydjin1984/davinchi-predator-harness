@@ -258,15 +258,21 @@
                 <StackPanel Grid.Row="0" Spacing="8">
                   <TextBlock Text="Подключение MCP-серверов (STDIO / Streamable HTTP / SSE)" Classes="h2" />
                   <StackPanel Orientation="Horizontal" Spacing="8">
-                    <TextBox x:Name="McpNameBox" Width="150" Watermark="id / имя" />
-                    <ComboBox x:Name="McpTransportCombo" Width="150" SelectedIndex="0">
+                    <TextBox x:Name="McpNameBox" Width="130" Watermark="id" />
+                    <ComboBox x:Name="McpTransportCombo" Width="110" SelectedIndex="0">
                       <ComboBoxItem Content="stdio" />
                       <ComboBoxItem Content="http" />
                       <ComboBoxItem Content="sse" />
                     </ComboBox>
-                    <TextBox x:Name="McpCommandBox" Width="260" Watermark="команда (stdio), напр. npx" />
-                    <TextBox x:Name="McpUrlBox" Width="260" Watermark="URL (http/sse)" />
+                    <TextBox x:Name="McpCommandBox" Width="200" Watermark="команда, напр. npx" />
+                    <TextBox x:Name="McpArgsBox" Width="300" Watermark="аргументы: -y @upstash/context7-mcp" />
                     <Button Content="Добавить" Classes="accent" Click="OnMcpAddClick" />
+                    <Button Content="Context7" Click="OnMcpContext7Click" ToolTip.Tip="Быстрый пресет документации Context7 (HTTP)" />
+                  </StackPanel>
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <TextBox x:Name="McpUrlBox" Width="380" Watermark="URL (http/sse): https://mcp.context7.com/mcp" />
+                    <TextBox x:Name="McpEnvBox" Width="330" Watermark="env: KEY=VALUE; KEY2=VALUE2" />
+                    <TextBlock Text="аргументы и env применяются к stdio-серверу" Classes="muted" FontSize="10" VerticalAlignment="Center" />
                   </StackPanel>
                   <StackPanel Orientation="Horizontal" Spacing="8">
                     <Button Content="Подключить" Click="OnMcpConnectClick" />

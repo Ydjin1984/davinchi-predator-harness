@@ -909,13 +909,54 @@ async fn list_mcp(State(state): State<AppState>) -> Result<Json<Value>, ApiError
     Ok(Json(json!({
         "servers": state.runtime.mcp.list_configs()?,
         "connected": state.runtime.mcp.connected(),
+        "status": state.runtime.mcp.statuses(),
         "tools": state.runtime.mcp.tools(),
         "resources": state.runtime.mcp.resources(),
         "prompts": state.runtime.mcp.prompts(),
     })))
 }
 
-async fn add_mcp(State(state): State<AppState>, Json(cfg): Json<McpServerConfig>) -> Result<Json<Value>, ApiError> {
+async fn add_mcp(State(state): State<AppState>, Json(mut cfg): Json<McpServerConfig>) -> Result<Json<Value>, ApiError> {
+    // Validate before touching the database: a broken row used to survive and
+    // then fail on every start with an opaque 500.
+    let id = cfg.id.trim().to_string();
+    if id.is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "MCP server id is required".into()));
+    }
+    if id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "MCP server id may contain only letters, digits, '-', '_' and '.'".into(),
+        ));
+    }
+    cfg.id = id;
+    if cfg.name.trim().is_empty() {
+        cfg.name = cfg.id.clone();
+    }
+    let transport = cfg.transport.trim().to_ascii_lowercase();
+    cfg.transport = match transport.as_str() {
+        "stdio" | "http" | "sse" | "streamable_http" | "streamable-http" => transport,
+        _ => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported MCP transport: {}", cfg.transport),
+            ))
+        }
+    };
+    if cfg.transport == "stdio" {
+        if cfg.command.as_deref().unwrap_or("").trim().is_empty() {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "stdio server needs a command".into()));
+        }
+    } else {
+        let url = cfg.url.as_deref().unwrap_or("").trim().to_string();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "http/sse server needs an http(s) URL".into(),
+            ));
+        }
+        cfg.url = Some(davinci_core::mcp::normalize_url(&url));
+    }
     state.runtime.store.put_mcp_server(
         &cfg.id,
         &cfg.name,
@@ -924,10 +965,16 @@ async fn add_mcp(State(state): State<AppState>, Json(cfg): Json<McpServerConfig>
         &json!(cfg.args),
         cfg.url.as_deref(),
         &json!(cfg.headers),
+        &json!(cfg.env),
     )?;
     state.runtime.mcp.connect(cfg.clone()).await?;
     state.runtime.mcp.register_tools(&state.runtime.tools);
-    Ok(Json(json!({"ok": true, "server": cfg})))
+    Ok(Json(json!({
+        "ok": true,
+        "server": cfg,
+        "status": state.runtime.mcp.status_for(&cfg.id),
+        "tools": state.runtime.mcp.tools_for_server(&cfg.id),
+    })))
 }
 
 async fn delete_mcp(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
@@ -940,7 +987,11 @@ async fn connect_mcp(State(state): State<AppState>, Path(id): Path<String>) -> R
     let cfg = state.runtime.mcp.list_configs()?.into_iter().find(|c| c.id == id).ok_or_else(|| HarnessError::NotFound(id.clone()))?;
     state.runtime.mcp.connect(cfg).await?;
     state.runtime.mcp.register_tools(&state.runtime.tools);
-    Ok(Json(json!({"ok": true})))
+    Ok(Json(json!({
+        "ok": true,
+        "status": state.runtime.mcp.status_for(&id),
+        "tools": state.runtime.mcp.tools_for_server(&id),
+    })))
 }
 
 async fn disconnect_mcp(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {

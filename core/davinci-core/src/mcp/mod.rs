@@ -22,6 +22,8 @@ use std::time::Duration;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {
     pub id: String,
+    /// Display name; falls back to the id when a client omits it.
+    #[serde(default)]
     pub name: String,
     pub transport: String,
     #[serde(default)]
@@ -32,6 +34,9 @@ pub struct McpServerConfig {
     pub url: Option<String>,
     #[serde(default)]
     pub headers: HashMap<String, String>,
+    /// Environment passed to a stdio server (tokens, proxy settings, ...).
+    #[serde(default)]
+    pub env: HashMap<String, String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(default = "default_permission")]
@@ -77,6 +82,17 @@ pub struct McpPrompt {
     pub arguments: Value,
 }
 
+/// Runtime state of one configured server, shown by /api/mcp and the GUI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerStatus {
+    pub id: String,
+    /// connected | error | disconnected
+    pub state: String,
+    pub error: Option<String>,
+    pub tools: usize,
+    pub last_attempt: Option<String>,
+}
+
 #[async_trait]
 pub trait McpTransport: Send + Sync {
     async fn request(&self, method: &str, params: Value) -> Result<Value>;
@@ -92,6 +108,7 @@ pub struct ServerHandle {
 pub struct McpManager {
     servers: Arc<RwLock<HashMap<String, Arc<ServerHandle>>>>,
     tools: Arc<RwLock<Vec<McpTool>>>,
+    states: Arc<RwLock<HashMap<String, ServerStatus>>>,
     resources: Arc<RwLock<HashMap<String, Vec<McpResource>>>>,
     prompts: Arc<RwLock<HashMap<String, Vec<McpPrompt>>>>,
     store: Store,
@@ -105,6 +122,7 @@ impl McpManager {
         Self {
             servers: Arc::new(RwLock::new(HashMap::new())),
             tools: Arc::new(RwLock::new(Vec::new())),
+            states: Arc::new(RwLock::new(HashMap::new())),
             resources: Arc::new(RwLock::new(HashMap::new())),
             prompts: Arc::new(RwLock::new(HashMap::new())),
             store,
@@ -126,24 +144,108 @@ impl McpManager {
             .collect())
     }
 
-    pub async fn start_all(&self) {
+    /// Connect every enabled server without blocking startup.
+    ///
+    /// A stdio server started through npx may need tens of seconds to fetch
+    /// its package on first use; the runtime must not wait for that before it
+    /// can answer the first chat request. Tools become visible per server as
+    /// soon as that server is ready.
+    pub fn start_all(self: &Arc<Self>) {
         let cfgs = self.list_configs().unwrap_or_default();
         for cfg in cfgs.into_iter().filter(|c| c.enabled) {
-            if let Err(e) = self.connect(cfg.clone()).await {
-                tracing::warn!(server = %cfg.id, error = %e, "MCP server failed to start");
-                self.events.publish("mcp.error", None, None, json!({"server": cfg.id, "error": e.to_string()}));
+            if cfg.id.trim().is_empty() {
+                continue;
+            }
+            self.set_status(&cfg.id, "connecting", None, 0);
+            let me = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = me.connect(cfg.clone()).await {
+                    tracing::warn!(server = %cfg.id, error = %e, "MCP server failed to start");
+                }
+                // Proxies are registered as each server becomes ready, so a
+                // slow npx download does not delay the first chat request.
+                me.register_tools(&me.registry);
+            });
+        }
+    }
+
+    fn set_status(&self, id: &str, state: &str, error: Option<String>, tools: usize) {
+        let mut states = self.states.write();
+        let entry = states.entry(id.to_string()).or_insert_with(|| ServerStatus {
+            id: id.to_string(),
+            state: "disconnected".into(),
+            error: None,
+            tools: 0,
+            last_attempt: None,
+        });
+        entry.state = state.to_string();
+        entry.error = error;
+        entry.tools = tools;
+        entry.last_attempt = Some(chrono::Utc::now().to_rfc3339());
+    }
+
+    pub fn statuses(&self) -> Vec<ServerStatus> {
+        let mut v: Vec<_> = self.states.read().values().cloned().collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        v
+    }
+
+    pub fn status_for(&self, id: &str) -> Option<ServerStatus> {
+        self.states.read().get(id).cloned()
+    }
+
+    pub async fn connect(&self, cfg: McpServerConfig) -> Result<()> {
+        let cfg = self.normalize_config(cfg);
+        let id = cfg.id.clone();
+        self.set_status(&id, "connecting", None, 0);
+        match self.connect_inner(cfg).await {
+            Ok(()) => {
+                let tools = self.tools_for_server(&id).len();
+                self.set_status(&id, "connected", None, tools);
+                Ok(())
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.set_status(&id, "error", Some(msg.clone()), 0);
+                self.events.publish("mcp.error", None, None, json!({"server": id, "error": msg}));
+                Err(e)
             }
         }
     }
 
-    pub async fn connect(&self, cfg: McpServerConfig) -> Result<()> {
+    /// Endpoints that moved upstream are rewritten and persisted once, so an
+    /// old row cannot keep failing with "not found" after an upgrade.
+    fn normalize_config(&self, mut cfg: McpServerConfig) -> McpServerConfig {
+        let Some(url) = cfg.url.clone() else { return cfg };
+        let fixed = normalize_url(&url);
+        if fixed == url {
+            return cfg;
+        }
+        tracing::info!(target: "mcp", server = %cfg.id, from = %url, to = %fixed, "MCP endpoint migrated");
+        cfg.url = Some(fixed.clone());
+        if let Err(e) = self.store.put_mcp_server(
+            &cfg.id,
+            &cfg.name,
+            &cfg.transport,
+            cfg.command.as_deref(),
+            &json!(cfg.args),
+            Some(&fixed),
+            &json!(cfg.headers),
+            &json!(cfg.env),
+        ) {
+            tracing::warn!(target: "mcp", server = %cfg.id, error = %e, "cannot persist migrated MCP endpoint");
+        }
+        cfg
+    }
+
+    async fn connect_inner(&self, cfg: McpServerConfig) -> Result<()> {
         if cfg.id.trim().is_empty() {
             return Err(HarnessError::Mcp("server id is empty".into()));
         }
         let transport: Arc<dyn McpTransport> = match cfg.transport.as_str() {
             "stdio" => {
                 let cmd = cfg.command.clone().ok_or_else(|| HarnessError::Mcp("stdio server needs command".into()))?;
-                Arc::new(stdio::StdioTransport::spawn(&cmd, &cfg.args).await?)
+                Arc::new(stdio::StdioTransport::spawn(&cmd, &cfg.args, &cfg.env).await?)
             }
             "http" | "streamable_http" | "streamable-http" => {
                 let url = cfg.url.clone().ok_or_else(|| HarnessError::Mcp("http server needs url".into()))?;
@@ -176,7 +278,13 @@ impl McpManager {
         if let Some(old) = old {
             old.transport.close().await;
         }
-        self.refresh_server_tools(&handle).await?;
+        if let Err(e) = self.refresh_server_tools(&handle).await {
+            // Do not leave a half-connected server behind: without its tool
+            // inventory the model would see the server but no tools.
+            self.servers.write().remove(&cfg.id);
+            handle.transport.close().await;
+            return Err(HarnessError::Mcp(format!("tools/list failed: {e}")));
+        }
         self.refresh_resources(&handle).await.ok();
         self.refresh_prompts(&handle).await.ok();
         self.events.publish("mcp.connected", None, None, json!({
@@ -199,6 +307,7 @@ impl McpManager {
             h.transport.close().await;
         }
         self.tools.write().retain(|t| t.server_id != id);
+        self.set_status(id, "disconnected", None, 0);
     }
 
     fn unregister_tools(&self, server_id: &str) {
@@ -337,6 +446,16 @@ impl McpManager {
             .get(server_id)
             .cloned()
             .ok_or_else(|| HarnessError::Mcp(format!("server {server_id} is not connected")))?;
+        let known = self
+            .tools
+            .read()
+            .iter()
+            .any(|t| t.server_id == server_id && t.name == tool);
+        if !known {
+            return Err(HarnessError::Mcp(format!(
+                "server {server_id} does not expose a tool named {tool}"
+            )));
+        }
         let started = std::time::Instant::now();
         let resp = handle
             .transport
@@ -447,6 +566,18 @@ impl Tool for McpToolProxy {
             })
             .unwrap_or_else(|| resp.to_string());
         Ok(ToolOutput { content, is_error, data: Some(resp) })
+    }
+}
+
+/// Endpoints that moved upstream. Context7 retired /api/mcp (404) and now
+/// serves MCP from mcp.context7.com.
+pub fn normalize_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/').to_string();
+    match trimmed.as_str() {
+        "https://context7.com/api/mcp" | "http://context7.com/api/mcp" => {
+            "https://mcp.context7.com/mcp".to_string()
+        }
+        _ => trimmed,
     }
 }
 

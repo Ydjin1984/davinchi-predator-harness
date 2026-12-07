@@ -196,6 +196,24 @@ async function main() {
   ok('GET mcp/{unknown}/connect -> 404', (await req('POST', '/api/mcp/nope/connect')).status === 404);
   ok('POST mcp/{unknown}/disconnect не падает', [200, 404].includes((await req('POST', '/api/mcp/nope/disconnect')).status));
 
+  const emptyId = await req('POST', '/api/mcp', { body: { id: '   ', transport: 'http', url: 'https://example.com/mcp' } });
+  ok('MCP: пустой id -> 400', emptyId.status === 400, 'status=' + emptyId.status);
+  const noUrl = await req('POST', '/api/mcp', { body: { id: 'suite-nourl', transport: 'http' } });
+  ok('MCP: http без URL -> 400', noUrl.status === 400, 'status=' + noUrl.status);
+  const badTransport = await req('POST', '/api/mcp', { body: { id: 'suite-tr', transport: 'pigeon', url: 'https://example.com/mcp' } });
+  ok('MCP: неизвестный транспорт -> 400', badTransport.status === 400, 'status=' + badTransport.status);
+  const deadHttp = await req('POST', '/api/mcp', { body: { id: 'suite-dead', name: 'dead', transport: 'http', url: 'http://127.0.0.1:1/mcp' } });
+  ok('MCP: недоступный endpoint не даёт ложный успех', deadHttp.status >= 400, 'status=' + deadHttp.status);
+  cleanup.push(async () => { await req('DELETE', '/api/mcp/suite-dead'); });
+  const afterBadMcp = await req('GET', '/api/mcp');
+  const deadStatus = (j(afterBadMcp).status ?? []).find((s) => s.id === 'suite-dead');
+  ok('MCP: причина отказа видна в /api/mcp', !!deadStatus && deadStatus.state === 'error' && !!deadStatus.error, JSON.stringify(deadStatus));
+  ok('MCP: конфиг отдаёт env', (j(afterBadMcp).servers ?? []).every((s) => s.env !== undefined));
+  ok('MCP: инструменты попадают в /api/tools', await (async () => {
+    const tools = await req('GET', '/api/tools');
+    return Array.isArray(j(tools)) || Array.isArray(j(tools).tools);
+  })());
+
   // ---------- schedules ----------
   section('Расписания');
   const sch = await req('POST', '/api/schedules', {

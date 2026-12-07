@@ -61,6 +61,18 @@ sequenceDiagram
 | POST | `/api/voice/speak` | SAPI TTS |
 | GET | `/api/audit` | аудит |
 
+### MCP
+
+`GET /api/mcp` отдаёт конфигурации (`servers`, включая `env`), состояние
+каждого сервера (`status`: `connected` / `error` / `connecting` /
+`disconnected`, число инструментов и текст ошибки), `connected`, `tools`,
+`resources` и `prompts`. `POST /api/mcp` валидирует конфигурацию (id,
+транспорт, команда для stdio, http(s)-URL для http/sse) и возвращает
+`400` с объяснением. Недоступный сервер даёт `502` и запись `error` в
+`status` — ложного успеха нет. Устаревший адрес Context7
+(`context7.com/api/mcp`) автоматически заменяется на `https://mcp.context7.com/mcp`.
+MCP-инструменты доступны агенту как `mcp__<server>__<tool>` и видны в `/api/tools`.
+
 ## 2. Пример
 
 ```powershell

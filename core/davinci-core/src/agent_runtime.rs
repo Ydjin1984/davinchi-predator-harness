@@ -104,8 +104,7 @@ impl Runtime {
             self_weak: OnceLock::new(),
         });
         let _ = runtime.self_weak.set(Arc::downgrade(&runtime));
-        runtime.mcp.start_all().await;
-        runtime.mcp.register_tools(&runtime.tools);
+        runtime.mcp.clone().start_all();
         runtime.recover().await?;
         Ok(runtime)
     }

@@ -137,6 +137,7 @@ impl Store {
                 args TEXT NOT NULL DEFAULT '[]',
                 url TEXT,
                 headers TEXT NOT NULL DEFAULT '{}',
+                env TEXT NOT NULL DEFAULT '{}',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -186,6 +187,8 @@ impl Store {
         // Lightweight migration for existing databases created before call_id
         // was added; a duplicate-column error is expected and harmless.
         let _ = conn.execute("ALTER TABLE approvals ADD COLUMN call_id TEXT", []);
+        // MCP servers gained an env map (API keys, tokens, proxies) in 0.4.2.
+        let _ = conn.execute("ALTER TABLE mcp_servers ADD COLUMN env TEXT NOT NULL DEFAULT '{}'", []);
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
 
@@ -593,7 +596,7 @@ impl Store {
 
     pub fn list_mcp_servers(&self) -> Result<Vec<Value>> {
         let c = self.conn.lock();
-        let mut stmt = c.prepare("SELECT id,name,transport,command,args,url,headers,enabled FROM mcp_servers ORDER BY name")?;
+        let mut stmt = c.prepare("SELECT id,name,transport,command,args,url,headers,env,enabled FROM mcp_servers ORDER BY name")?;
         let rows = stmt.query_map([], |r| {
             Ok(serde_json::json!({
                 "id": r.get::<_, String>(0)?,
@@ -603,20 +606,31 @@ impl Store {
                 "args": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(Value::Array(vec![])),
                 "url": r.get::<_, Option<String>>(5)?,
                 "headers": serde_json::from_str::<Value>(&r.get::<_, String>(6)?).unwrap_or(Value::Object(Default::default())),
-                "enabled": r.get::<_, i64>(7)? != 0,
+                "env": serde_json::from_str::<Value>(&r.get::<_, String>(7)?).unwrap_or(Value::Object(Default::default())),
+                "enabled": r.get::<_, i64>(8)? != 0,
             }))
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    pub fn put_mcp_server(&self, id: &str, name: &str, transport: &str, command: Option<&str>, args: &Value, url: Option<&str>, headers: &Value) -> Result<()> {
+    pub fn put_mcp_server(
+        &self,
+        id: &str,
+        name: &str,
+        transport: &str,
+        command: Option<&str>,
+        args: &Value,
+        url: Option<&str>,
+        headers: &Value,
+        env: &Value,
+    ) -> Result<()> {
         let c = self.conn.lock();
         c.execute(
-            "INSERT INTO mcp_servers(id,name,transport,command,args,url,headers,enabled,created_at,updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?8)
+            "INSERT INTO mcp_servers(id,name,transport,command,args,url,headers,env,enabled,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,?9,?9)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name,transport=excluded.transport,command=excluded.command,
-             args=excluded.args,url=excluded.url,headers=excluded.headers,updated_at=excluded.updated_at",
-            params![id, name, transport, command, serde_json::to_string(args)?, url, serde_json::to_string(headers)?, now().to_rfc3339()],
+             args=excluded.args,url=excluded.url,headers=excluded.headers,env=excluded.env,updated_at=excluded.updated_at",
+            params![id, name, transport, command, serde_json::to_string(args)?, url, serde_json::to_string(headers)?, serde_json::to_string(env)?, now().to_rfc3339()],
         )?;
         Ok(())
     }

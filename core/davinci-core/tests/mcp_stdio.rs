@@ -1,16 +1,13 @@
 use davinci_core::events::EventBus;
 use davinci_core::mcp::{McpManager, McpServerConfig};
 use davinci_core::store::Store;
+use davinci_core::tools::ToolRegistry;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[tokio::test]
-async fn stdio_mcp_lists_and_calls_tools() {
-    let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("mcp-mock.mjs");
-    std::fs::write(&script, r#"
+const MOCK: &str = r#"
 import readline from 'node:readline';
 const rl = readline.createInterface({input: process.stdin});
 function send(o){ process.stdout.write(JSON.stringify(o) + '\n'); }
@@ -20,7 +17,10 @@ rl.on('line', (line) => {
     send({jsonrpc:'2.0', id: msg.id, result:{protocolVersion:'2025-06-18', capabilities:{tools:{},resources:{},prompts:{}}, serverInfo:{name:'mock', version:'1.0'}}});
   } else if (msg.method === 'notifications/initialized') {
   } else if (msg.method === 'tools/list') {
-    send({jsonrpc:'2.0', id: msg.id, result:{tools:[{name:'echo', description:'Echo text', inputSchema:{type:'object',properties:{text:{type:'string'}},required:['text']}}]}});
+    const token = process.env.MCP_TEST_TOKEN || 'none';
+    send({jsonrpc:'2.0', id: msg.id, result:{tools:[
+      {name:'echo', description:'Echo text token=' + token, inputSchema:{type:'object',properties:{text:{type:'string'}},required:['text']}}
+    ]}});
   } else if (msg.method === 'resources/list') {
     send({jsonrpc:'2.0', id: msg.id, result:{resources:[{uri:'mock://doc', name:'doc', mimeType:'text/plain'}]}});
   } else if (msg.method === 'prompts/list') {
@@ -32,16 +32,36 @@ rl.on('line', (line) => {
     send({jsonrpc:'2.0', id: msg.id, error:{code:-32601, message:'not found'}});
   }
 });
-"#).unwrap();
+"#;
 
+fn base_config(command: String, args: Vec<String>) -> McpServerConfig {
+    McpServerConfig {
+        id: "mock".into(),
+        name: "Mock".into(),
+        transport: "stdio".into(),
+        command: Some(command),
+        args,
+        url: None,
+        headers: HashMap::new(),
+        env: HashMap::new(),
+        enabled: true,
+        permission: "approval_required".into(),
+    }
+}
+
+fn manager() -> Arc<McpManager> {
     let store = Store::open_in_memory().unwrap();
-    let events = EventBus::default();
-    let manager = Arc::new(McpManager::new(store, events, davinci_core::tools::ToolRegistry::empty()));
-    let cfg = McpServerConfig {
-        id: "mock".into(), name: "Mock".into(), transport: "stdio".into(),
-        command: Some("node".into()), args: vec![script.to_string_lossy().to_string()],
-        url: None, headers: HashMap::new(), enabled: true, permission: "approval_required".into(),
-    };
+    Arc::new(McpManager::new(store, EventBus::default(), ToolRegistry::empty()))
+}
+
+#[tokio::test]
+async fn stdio_mcp_lists_and_calls_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mcp-mock.mjs");
+    std::fs::write(&script, MOCK).unwrap();
+
+    let manager = manager();
+    let cfg = base_config("node".into(), vec![script.to_string_lossy().to_string()]);
     manager.connect(cfg).await.unwrap();
     let tools = manager.tools();
     assert_eq!(tools.len(), 1);
@@ -52,6 +72,54 @@ rl.on('line', (line) => {
     assert_eq!(text, "echo:hi");
     assert!(manager.resources().get("mock").unwrap().len() == 1);
     assert!(manager.prompts().get("mock").unwrap().len() == 1);
+    assert_eq!(manager.status_for("mock").unwrap().state, "connected");
     manager.disconnect("mock").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+#[tokio::test]
+async fn stdio_env_reaches_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mcp-mock.mjs");
+    std::fs::write(&script, MOCK).unwrap();
+
+    let manager = manager();
+    let mut cfg = base_config("node".into(), vec![script.to_string_lossy().to_string()]);
+    cfg.env.insert("MCP_TEST_TOKEN".into(), "s3cret-value".into());
+    manager.connect(cfg).await.unwrap();
+    let tools = manager.tools();
+    assert_eq!(tools.len(), 1);
+    assert!(
+        tools[0].description.contains("s3cret-value"),
+        "env was not passed to the server: {}",
+        tools[0].description
+    );
+}
+
+/// Windows package managers are .cmd shims: CreateProcess cannot run them
+/// directly, so the transport must go through cmd.exe.
+#[cfg(windows)]
+#[tokio::test]
+async fn stdio_runs_a_cmd_shim() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mcp-mock.mjs");
+    std::fs::write(&script, MOCK).unwrap();
+    let shim = dir.path().join("mock-server.cmd");
+    std::fs::write(&shim, "@echo off\r\nnode \"%~dp0mcp-mock.mjs\"\r\n").unwrap();
+
+    let manager = manager();
+    let cfg = base_config(shim.to_string_lossy().to_string(), vec![]);
+    manager.connect(cfg).await.unwrap();
+    assert_eq!(manager.tools().len(), 1);
+    let result = manager.call("mock", "echo", json!({"text":"via-cmd"})).await.unwrap();
+    assert_eq!(result["content"][0]["text"].as_str().unwrap(), "echo:via-cmd");
+}
+
+#[tokio::test]
+async fn unknown_command_reports_a_useful_error() {
+    let manager = manager();
+    let cfg = base_config("definitely-not-a-real-mcp-binary".into(), vec![]);
+    let err = manager.connect(cfg).await.unwrap_err().to_string();
+    assert!(err.contains("executable not found"), "unexpected error: {err}");
+    assert_eq!(manager.status_for("mock").unwrap().state, "error");
 }

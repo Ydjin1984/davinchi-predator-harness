@@ -2340,24 +2340,53 @@ public partial class MainWindow : Window
         _mcpServers.Clear();
         McpList.Items.Clear();
         McpToolsList.Items.Clear();
+
+        // Per-server runtime state: a configured server is not the same as a
+        // connected one, and the reason a connection failed must be visible.
+        var statuses = new Dictionary<string, (string State, string Error, int Tools)>(StringComparer.OrdinalIgnoreCase);
+        if (root.TryGetProperty("status", out var st) && st.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var s in st.EnumerateArray())
+            {
+                var sid = S(s, "id");
+                var count = s.TryGetProperty("tools", out var tn) && tn.TryGetInt32(out var tv) ? tv : 0;
+                statuses[sid] = (S(s, "state"), S(s, "error"), count);
+            }
+        }
+        var connectedCount = 0;
+        if (root.TryGetProperty("connected", out var conn) && conn.ValueKind == JsonValueKind.Array)
+            connectedCount = conn.GetArrayLength();
+
         if (root.TryGetProperty("servers", out var servers) && servers.ValueKind == JsonValueKind.Array)
         {
             foreach (var s in servers.EnumerateArray())
             {
                 _mcpServers.Add(s.Clone());
-                McpList.Items.Add(new ListBoxItem
+                var id = S(s, "id");
+                statuses.TryGetValue(id, out var status);
+                var state = string.IsNullOrEmpty(status.State) ? "disconnected" : status.State;
+                var color = state switch
                 {
-                    Tag = S(s, "id"),
-                    Content = new StackPanel
-                    {
-                        Spacing = 2,
-                        Children =
-                        {
-                            new TextBlock { Text = S(s, "name") + "  ·  " + S(s, "transport"), FontSize = 12, FontWeight = FontWeight.SemiBold },
-                            new TextBlock { Text = S(s, "command", S(s, "url")), FontSize = 10, Foreground = Brush.Parse("#8D97AA") }
-                        }
-                    }
-                });
+                    "connected" => "#3FB950",
+                    "error" => "#F85149",
+                    "connecting" => "#D29922",
+                    _ => "#8D97AA",
+                };
+                var label = state switch
+                {
+                    "connected" => $"подключён · инструментов: {status.Tools}",
+                    "error" => "ошибка подключения",
+                    "connecting" => "подключение…",
+                    "disconnected" => "не подключён",
+                    _ => state,
+                };
+                var panel = new StackPanel { Spacing = 2 };
+                panel.Children.Add(new TextBlock { Text = S(s, "name") + "  ·  " + S(s, "transport"), FontSize = 12, FontWeight = FontWeight.SemiBold });
+                panel.Children.Add(new TextBlock { Text = S(s, "command", S(s, "url")), FontSize = 10, Foreground = Brush.Parse("#8D97AA") });
+                panel.Children.Add(new TextBlock { Text = label, FontSize = 10, Foreground = Brush.Parse(color) });
+                if (!string.IsNullOrWhiteSpace(status.Error))
+                    panel.Children.Add(new TextBlock { Text = status.Error, FontSize = 10, Foreground = Brush.Parse("#F85149"), TextWrapping = TextWrapping.Wrap });
+                McpList.Items.Add(new ListBoxItem { Tag = id, Content = panel });
             }
         }
         if (root.TryGetProperty("tools", out var tools) && tools.ValueKind == JsonValueKind.Array)
@@ -2369,7 +2398,7 @@ public partial class MainWindow : Window
                 McpToolsList.Items.Add(new ListBoxItem { Content = new StackPanel { Spacing = 2, Children = { new TextBlock { Text = title, FontSize = 11, FontWeight = FontWeight.SemiBold }, new TextBlock { Text = desc, FontSize = 10, Foreground = Brush.Parse("#8D97AA"), TextWrapping = TextWrapping.Wrap } } } });
             }
         }
-        McpHint.Text = $"серверов: {_mcpServers.Count}";
+        McpHint.Text = $"серверов: {_mcpServers.Count} · подключено: {connectedCount}";
         await LoadMcpSummaryAsync();
     }
 
@@ -2379,22 +2408,105 @@ public partial class MainWindow : Window
         var name = McpNameBox.Text?.Trim();
         if (string.IsNullOrEmpty(name)) { SetStatus("Укажите id MCP-сервера."); return; }
         var transport = (McpTransportCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "stdio";
-        var commandLine = McpCommandBox.Text?.Trim() ?? "";
-        var parts = commandLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var command = McpCommandBox.Text?.Trim() ?? "";
+        var args = new List<string>();
+        var argsText = McpArgsBox.Text?.Trim() ?? "";
+        if (argsText.Length > 0) args.AddRange(SplitCommandLine(argsText));
+        if (!string.IsNullOrEmpty(command))
+        {
+            // Users may paste a whole command line into the command box; split
+            // it so "npx -y pkg" still produces command + args.
+            var parts = SplitCommandLine(command);
+            if (parts.Count > 1)
+            {
+                command = parts[0];
+                args.InsertRange(0, parts.Skip(1));
+            }
+        }
         try
         {
             await _api.PostAsync("/api/mcp", new
             {
                 id = name, name, transport,
-                command = parts.Length > 0 ? parts[0] : null,
-                args = parts.Length > 1 ? parts.Skip(1).ToArray() : Array.Empty<string>(),
-                url = string.IsNullOrWhiteSpace(McpUrlBox.Text) ? null : McpUrlBox.Text,
-                headers = new Dictionary<string, string>()
+                command = string.IsNullOrWhiteSpace(command) ? null : command,
+                args = args.ToArray(),
+                url = string.IsNullOrWhiteSpace(McpUrlBox.Text) ? null : McpUrlBox.Text.Trim(),
+                headers = new Dictionary<string, string>(),
+                env = ParseEnv(McpEnvBox.Text),
             });
             await LoadMcpAsync();
             SetStatus("MCP-сервер добавлен.");
         }
-        catch (Exception ex) { SetStatus("MCP: " + ex.Message); }
+        catch (Exception ex) { SetStatus("MCP: " + ex.Message); await LoadMcpAsync(); }
+    }
+
+    private async void OnMcpContext7Click(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null) return;
+        McpNameBox.Text = "context7";
+        McpTransportCombo.SelectedIndex = 1;
+        McpCommandBox.Text = "";
+        McpArgsBox.Text = "";
+        McpUrlBox.Text = "https://mcp.context7.com/mcp";
+        McpEnvBox.Text = "";
+        try
+        {
+            await _api.PostAsync("/api/mcp", new
+            {
+                id = "context7",
+                name = "Context7 Documentation",
+                transport = "http",
+                command = (string?)null,
+                args = Array.Empty<string>(),
+                url = "https://mcp.context7.com/mcp",
+                headers = new Dictionary<string, string>(),
+                env = new Dictionary<string, string>(),
+            });
+            await LoadMcpAsync();
+            SetStatus("Context7 подключён.");
+        }
+        catch (Exception ex) { SetStatus("Context7: " + ex.Message); await LoadMcpAsync(); }
+    }
+
+    private static List<string> SplitCommandLine(string text)
+    {
+        var result = new List<string>();
+        var current = "";
+        var quote = '\0';
+        foreach (var ch in text)
+        {
+            if (quote != '\0')
+            {
+                if (ch == quote) quote = '\0';
+                else current += ch;
+            }
+            else if (ch == '"' || ch == '\'')
+            {
+                quote = ch;
+            }
+            else if (char.IsWhiteSpace(ch))
+            {
+                if (current.Length > 0) { result.Add(current); current = ""; }
+            }
+            else current += ch;
+        }
+        if (current.Length > 0) result.Add(current);
+        return result;
+    }
+
+    private static Dictionary<string, string> ParseEnv(string? text)
+    {
+        var env = new Dictionary<string, string>();
+        if (string.IsNullOrWhiteSpace(text)) return env;
+        foreach (var chunk in text.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var idx = chunk.IndexOf('=');
+            if (idx <= 0) continue;
+            var key = chunk[..idx].Trim();
+            var value = chunk[(idx + 1)..].Trim();
+            if (key.Length > 0) env[key] = value;
+        }
+        return env;
     }
 
     private string? SelectedMcpId() => (McpList.SelectedItem as ListBoxItem)?.Tag as string;

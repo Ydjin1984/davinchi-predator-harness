@@ -10,17 +10,27 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 use tokio::time::Duration;
 
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub struct StreamableHttpTransport {
     client: reqwest::Client,
     url: String,
     headers: HashMap<String, String>,
     session: RwLock<Option<String>>,
+    protocol: RwLock<Option<String>>,
     next_id: AtomicU64,
 }
 
 impl StreamableHttpTransport {
     pub async fn new(client: reqwest::Client, url: String, headers: HashMap<String, String>) -> Result<Self> {
-        Ok(Self { client, url, headers, session: RwLock::new(None), next_id: AtomicU64::new(1) })
+        Ok(Self {
+            client,
+            url,
+            headers,
+            session: RwLock::new(None),
+            protocol: RwLock::new(None),
+            next_id: AtomicU64::new(1),
+        })
     }
 
     fn apply_headers(&self, mut rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -29,6 +39,11 @@ impl StreamableHttpTransport {
         }
         if let Some(session) = self.session.read().clone() {
             rb = rb.header("Mcp-Session-Id", session);
+        }
+        // Streamable HTTP 2025-06-18 requires the negotiated version on every
+        // request after initialize; servers that enforce it answer 400.
+        if let Some(protocol) = self.protocol.read().clone() {
+            rb = rb.header("MCP-Protocol-Version", protocol);
         }
         rb
     }
@@ -47,9 +62,68 @@ impl StreamableHttpTransport {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(HarnessError::Mcp(format!("HTTP {status}: {}", truncate(&text, 500))));
+            let hint = match status.as_u16() {
+                401 | 403 => " (the server rejected the credentials; check headers or env)",
+                404 => " (no MCP endpoint at this URL; check the address)",
+                405 => " (the endpoint does not accept Streamable HTTP POST)",
+                _ => "",
+            };
+            return Err(HarnessError::Mcp(format!("HTTP {status}: {}{}", truncate(&text, 500), hint)));
         }
         Ok(resp)
+    }
+
+    /// Read the JSON-RPC reply for id out of a Server-Sent Events stream.
+    ///
+    /// Calling resp.text() here waits for EOF. A conforming SSE server keeps
+    /// the stream open, so every call would hang until the transport timeout
+    /// and the server looked dead. Parse incrementally and return as soon as
+    /// the matching message arrives.
+    async fn read_sse_response(&self, resp: reqwest::Response, id: u64) -> Result<Value> {
+        let mut stream = resp.bytes_stream();
+        let mut buffer = String::new();
+        let deadline = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(HarnessError::Mcp("SSE response timeout after 120s".into()));
+            }
+            let next = tokio::time::timeout(remaining, stream.next()).await;
+            let chunk = match next {
+                Err(_) => return Err(HarnessError::Mcp("SSE response timeout after 120s".into())),
+                Ok(None) => break,
+                Ok(Some(Err(e))) => return Err(HarnessError::Mcp(format!("SSE stream error: {e}"))),
+                Ok(Some(Ok(chunk))) => chunk,
+            };
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = buffer.find("\n\n") {
+                let raw = buffer[..pos].replace("\r\n", "\n");
+                buffer.drain(..pos + 2);
+                if let Some(value) = self.parse_event(&raw, id) {
+                    return Ok(value);
+                }
+            }
+        }
+        Err(HarnessError::Mcp("SSE stream closed without a JSON-RPC response".into()))
+    }
+
+    fn parse_event(&self, raw: &str, id: u64) -> Option<Value> {
+        let (_, data) = parse_sse_event(raw);
+        if data.trim().is_empty() {
+            return None;
+        }
+        let value: Value = serde_json::from_str(&data).ok()?;
+        if !matches_id(&value, id) {
+            return None;
+        }
+        if let Some(protocol) = value
+            .get("result")
+            .and_then(|r| r.get("protocolVersion"))
+            .and_then(|p| p.as_str())
+        {
+            *self.protocol.write() = Some(protocol.to_string());
+        }
+        Some(value)
     }
 }
 
@@ -59,11 +133,14 @@ impl McpTransport for StreamableHttpTransport {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let resp = self.post(&body).await?;
-        let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let value = if content_type.contains("text/event-stream") {
-            let text = resp.text().await?;
-            parse_sse_results(&text, id)
-                .ok_or_else(|| HarnessError::Mcp(format!("{method}: no JSON-RPC response in SSE stream")))?
+            self.read_sse_response(resp, id).await?
         } else {
             resp.json::<Value>().await?
         };
@@ -75,8 +152,16 @@ impl McpTransport for StreamableHttpTransport {
 
     async fn notify(&self, method: &str, params: Value) -> Result<()> {
         let body = json!({"jsonrpc": "2.0", "method": method, "params": params});
-        let _ = self.post(&body).await?;
-        Ok(())
+        // A notification has no reply of its own: servers answer 202 and some
+        // keep the request open. Never let that stall the connection sequence.
+        match tokio::time::timeout(Duration::from_secs(10), self.post(&body)).await {
+            Ok(Ok(resp)) => {
+                let _ = resp.bytes().await;
+                Ok(())
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(HarnessError::Mcp(format!("{method}: notification timed out after 10s"))),
+        }
     }
 
     async fn close(&self) {}
@@ -87,7 +172,7 @@ impl McpTransport for StreamableHttpTransport {
 pub struct SseTransport {
     client: reqwest::Client,
     post_url: Arc<RwLock<Option<String>>>,
-    pending: Arc<RwLock<HashMap<u64, oneshot::Sender<Value>>>>,
+    pending: Arc<RwLock<HashMap<String, oneshot::Sender<Value>>>>,
     next_id: AtomicU64,
     reader: tokio::task::JoinHandle<()>,
 }
@@ -98,7 +183,7 @@ impl SseTransport {
         url: String,
         headers: HashMap<String, String>,
     ) -> Result<Self> {
-        let pending: Arc<RwLock<HashMap<u64, oneshot::Sender<Value>>>> = Arc::new(RwLock::new(HashMap::new()));
+        let pending: Arc<RwLock<HashMap<String, oneshot::Sender<Value>>>> = Arc::new(RwLock::new(HashMap::new()));
         let post_url: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
         let pending_bg = pending.clone();
         let post_bg = post_url.clone();
@@ -133,8 +218,8 @@ impl SseTransport {
                         }
                         "message" | "" => {
                             if let Ok(v) = serde_json::from_str::<Value>(&event.1) {
-                                if let Some(id) = v.get("id").and_then(|i| i.as_u64()) {
-                                    if let Some(tx) = pending_bg.write().remove(&id) {
+                                if let Some(key) = id_key(&v) {
+                                    if let Some(tx) = pending_bg.write().remove(&key) {
                                         let _ = tx.send(v);
                                     }
                                 }
@@ -166,15 +251,16 @@ impl McpTransport for SseTransport {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let post_url = self.post_url.read().clone()
             .ok_or_else(|| HarnessError::Mcp("SSE endpoint is not ready".into()))?;
+        let key = format!("n:{id}");
         let (tx, rx) = oneshot::channel();
-        self.pending.write().insert(id, tx);
+        self.pending.write().insert(key.clone(), tx);
         let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let resp = self.client.post(post_url).json(&body).send().await?;
         if !resp.status().is_success() {
-            self.pending.write().remove(&id);
+            self.pending.write().remove(&key);
             return Err(HarnessError::Mcp(format!("SSE POST HTTP {}", resp.status())));
         }
-        match tokio::time::timeout(Duration::from_secs(120), rx).await {
+        match tokio::time::timeout(RESPONSE_TIMEOUT, rx).await {
             Ok(Ok(v)) => {
                 if let Some(err) = v.get("error") {
                     return Err(HarnessError::Mcp(format!("{method}: {err}")));
@@ -183,7 +269,7 @@ impl McpTransport for SseTransport {
             }
             Ok(Err(_)) => Err(HarnessError::Mcp(format!("{method}: channel closed"))),
             Err(_) => {
-                self.pending.write().remove(&id);
+                self.pending.write().remove(&key);
                 Err(HarnessError::Mcp(format!("{method}: timeout")))
             }
         }
@@ -215,19 +301,20 @@ fn parse_sse_event(raw: &str) -> (String, String) {
     (event, data.join("\n"))
 }
 
-fn parse_sse_results(text: &str, id: u64) -> Option<Value> {
-    for block in text.split("\n\n") {
-        let (_, data) = parse_sse_event(block);
-        if data.trim().is_empty() {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(&data) {
-            if v.get("id").and_then(|i| i.as_u64()) == Some(id) {
-                return Some(v);
-            }
-        }
+fn id_key(value: &Value) -> Option<String> {
+    match value.get("id") {
+        Some(Value::Number(n)) => Some(format!("n:{n}")),
+        Some(Value::String(s)) => Some(format!("s:{s}")),
+        _ => None,
     }
-    None
+}
+
+fn matches_id(value: &Value, id: u64) -> bool {
+    match value.get("id") {
+        Some(Value::Number(n)) => n.as_u64() == Some(id),
+        Some(Value::String(s)) => s == &id.to_string(),
+        _ => false,
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {

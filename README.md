@@ -27,7 +27,7 @@ flowchart LR
 | LLM | OpenAI-compatible, Anthropic, DeepSeek, Ollama, llama.cpp, LM Studio, custom |
 | Контекст | оценка токенов, компактизация, сохранение целей |
 | Память | SQLite FTS5 + embeddings, candidate/validated/trusted |
-| MCP | STDIO, Streamable HTTP, SSE, tools/resources/prompts |
+| MCP | STDIO, Streamable HTTP, SSE, tools/resources/prompts, аргументы и env, статус и ошибка подключения в GUI, пресет Context7 |
 | Инструменты | файлы, shell, HTTP, clipboard, screenshot, окна, UIA, уведомления |
 | Безопасность | рабочая папка или режим «весь диск», approvals, DPAPI, loopback-only API, audit, опциональное авто-подтверждение |
 | Голос | WASAPI capture, VAD, whisper.cpp, RU/EN, PTT Ctrl+Alt+Space |
