@@ -1,9 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use davinci_core::agent_runtime::Runtime;
 use davinci_core::config::AppConfig;
-use davinci_core::model::TaskStatus;
+use davinci_core::model::{now, TaskStatus};
 use davinci_core::store::Store;
+use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -56,6 +57,7 @@ enum TaskCmd {
     List,
     Show { id: String },
     Cancel { id: String },
+    Pause { id: String },
     Resume { id: String },
 }
 
@@ -184,18 +186,171 @@ async fn task_cmd(path: PathBuf, cmd: TaskCmd) -> Result<()> {
                 println!("--- {:?} ---\n{}", m.role, m.content);
             }
         }
-        TaskCmd::Cancel { id } => {
-            let runtime = Runtime::new(path).await?;
-            let found = runtime.cancel_task(&id);
-            println!("cancel requested (control={found})");
+        TaskCmd::Cancel { id } => cancel(&cfg, &store, &id).await?,
+        TaskCmd::Pause { id } => pause(&cfg, &id).await?,
+        TaskCmd::Resume { id } => resume(&cfg, &id).await?,
+    }
+    Ok(())
+}
+
+/// Result of one call to the runtime's local HTTP API.
+enum ApiOutcome {
+    /// 2xx, with the parsed body (or `Null` when the body is not JSON).
+    Ok(Value),
+    /// The runtime answered with a refusal; the status code and body are the
+    /// server's own words, so the CLI never invents a different reason.
+    Http(u16, String),
+    /// Nothing answered: no runtime owns the agent loop right now.
+    Unreachable(String),
+}
+
+/// Minimal client for the loopback API.
+///
+/// Task control has to happen inside the process that runs the agent loop: a
+/// `RunControl` (the cancel token and the pause flag) lives in its in-memory
+/// map and is not visible to another process. Building a second `Runtime` here
+/// instead would be actively harmful, because `Runtime::new` runs recovery and
+/// would rewrite every active task of the live instance as PAUSED.
+struct ApiClient {
+    base: String,
+    token: String,
+}
+
+impl ApiClient {
+    fn from_config(cfg: &AppConfig) -> Self {
+        Self { base: format!("http://{}:{}", cfg.api.host, cfg.api.port), token: cfg.api.token.clone() }
+    }
+
+    async fn post(&self, path: &str) -> ApiOutcome {
+        let client = match reqwest::Client::builder().timeout(Duration::from_secs(30)).build() {
+            Ok(c) => c,
+            Err(e) => return ApiOutcome::Unreachable(e.to_string()),
+        };
+        let response = client
+            .post(format!("{}{}", self.base, path))
+            .header("x-davinci-token", &self.token)
+            // The control endpoints take no arguments, but the API expects a
+            // JSON content type on writes.
+            .json(&serde_json::json!({}))
+            .send()
+            .await;
+        let response = match response {
+            Ok(r) => r,
+            Err(e) => return ApiOutcome::Unreachable(short(&e.to_string())),
+        };
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        if status.is_success() {
+            ApiOutcome::Ok(serde_json::from_str(&body).unwrap_or(Value::Null))
+        } else {
+            ApiOutcome::Http(status.as_u16(), short(body.trim()))
         }
-        TaskCmd::Resume { id } => {
-            let runtime = Runtime::new(path).await?;
-            let t = runtime.resume_task(&id).await?;
-            println!("resumed: {}", t.id);
+    }
+}
+
+/// Percent-encodes one path segment so an id can never escape its route.
+///
+/// Only `A-Z a-z 0-9 - _` survive verbatim: `.` is deliberately encoded too,
+/// otherwise an id like `..` would be collapsed into a dot-segment by the URL
+/// normalisation that every HTTP client performs before the request is sent.
+fn path_segment(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for b in id.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+async fn cancel(cfg: &AppConfig, store: &Store, id: &str) -> Result<()> {
+    let api = ApiClient::from_config(cfg);
+    match api.post(&format!("/api/tasks/{}/cancel", path_segment(id))).await {
+        ApiOutcome::Ok(v) => {
+            let controlled = v.get("running_control_found").and_then(|b| b.as_bool()).unwrap_or(false);
+            if controlled {
+                println!("cancel requested: {id} (the runtime stops the running task)");
+            } else {
+                println!("cancel recorded: {id} (the task was not running)");
+            }
+        }
+        ApiOutcome::Http(404, _) => bail!("task not found: {id}"),
+        ApiOutcome::Http(code, body) => bail!("runtime refused to cancel {id} (HTTP {code}): {body}"),
+        ApiOutcome::Unreachable(why) => {
+            // No runtime owns the task, so a non-terminal row is stale state
+            // left over from a previous run. Closing it in the database is the
+            // intended meaning of `task cancel` in that situation.
+            let closed = cancel_stale(store, id)?;
+            if closed {
+                println!("runtime unreachable ({why}); marked stale task {id} as CANCELLED");
+            } else {
+                println!("task {id} was already finished; nothing to cancel");
+            }
         }
     }
     Ok(())
+}
+
+async fn pause(cfg: &AppConfig, id: &str) -> Result<()> {
+    let api = ApiClient::from_config(cfg);
+    match api.post(&format!("/api/tasks/{}/pause", path_segment(id))).await {
+        ApiOutcome::Ok(_) => println!("paused: {id}"),
+        ApiOutcome::Http(409, _) => bail!("task {id} is not running: nothing to pause"),
+        ApiOutcome::Http(404, _) => bail!("task not found: {id}"),
+        ApiOutcome::Http(code, body) => bail!("runtime refused to pause {id} (HTTP {code}): {body}"),
+        ApiOutcome::Unreachable(why) => bail!(
+            "runtime API is unreachable ({why}); pause only works while the runtime owns the task — start `davinci serve` or the GUI"
+        ),
+    }
+    Ok(())
+}
+
+async fn resume(cfg: &AppConfig, id: &str) -> Result<()> {
+    let api = ApiClient::from_config(cfg);
+    match api.post(&format!("/api/tasks/{}/resume", path_segment(id))).await {
+        ApiOutcome::Ok(v) => {
+            let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("RUNNING");
+            println!("resumed: {id} ({status})");
+        }
+        ApiOutcome::Http(404, _) => bail!("task not found: {id}"),
+        ApiOutcome::Http(code, body) => bail!("cannot resume {id} (HTTP {code}): {body}"),
+        ApiOutcome::Unreachable(why) => bail!(
+            "runtime API is unreachable ({why}); a resumed task runs inside the process that owns the agent loop — \
+             start `davinci serve` or the GUI, then retry. Starting it here would end with this command."
+        ),
+    }
+    Ok(())
+}
+
+/// Marks a stale task (and its children) cancelled without building a `Runtime`.
+///
+/// Returns false when the task was already in a terminal state.
+fn cancel_stale(store: &Store, id: &str) -> Result<bool> {
+    let root = store.get_task(id)?.with_context(|| format!("task not found: {id}"))?;
+    if root.status.is_terminal() {
+        return Ok(false);
+    }
+    let tasks = store.list_tasks(1000)?;
+    let mut stack = vec![id.to_string()];
+    let mut closed = false;
+    while let Some(current) = stack.pop() {
+        let Some(mut target) = store.get_task(&current)? else { continue };
+        if !target.status.is_terminal() {
+            target.status = TaskStatus::Cancelled;
+            target.updated_at = now();
+            if let Some(approval_id) = target.approval_id.take() {
+                let _ = store.resolve_approval(&approval_id, false, false);
+            }
+            store.save_task(&target)?;
+            closed = true;
+        }
+        for child in tasks.iter().filter(|t| t.parent_id.as_deref() == Some(current.as_str())) {
+            stack.push(child.id.clone());
+        }
+    }
+    Ok(closed)
 }
 
 async fn provider_cmd(path: PathBuf, cmd: ProviderCmd) -> Result<()> {
@@ -271,3 +426,101 @@ async fn doctor(path: PathBuf) -> Result<()> {
 fn short(s: &str) -> String {
     s.chars().take(160).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use davinci_core::model::Task;
+    use std::net::TcpListener;
+
+    fn temp_store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("davinci.sqlite3")).unwrap();
+        (dir, store)
+    }
+
+    fn running_task(store: &Store, id: &str, parent: Option<&str>) -> Task {
+        let mut task = Task::new("session", "orchestrator", "goal");
+        task.id = id.to_string();
+        task.status = TaskStatus::Running;
+        task.parent_id = parent.map(|p| p.to_string());
+        store.save_task(&task).unwrap();
+        task
+    }
+
+    #[test]
+    fn path_segment_cannot_escape_its_route() {
+        assert_eq!(path_segment("a1b2c3"), "a1b2c3");
+        assert_eq!(path_segment(".."), "%2E%2E");
+        assert_eq!(path_segment("../x"), "%2E%2E%2Fx");
+        assert!(!path_segment("../../etc/passwd").contains('/'));
+    }
+
+    #[test]
+    fn stale_task_is_cancelled_and_children_follow() {
+        let (_dir, store) = temp_store();
+        running_task(&store, "root", None);
+        running_task(&store, "child", Some("root"));
+        running_task(&store, "grandchild", Some("child"));
+
+        assert!(cancel_stale(&store, "root").unwrap());
+        for id in ["root", "child", "grandchild"] {
+            assert_eq!(store.get_task(id).unwrap().unwrap().status, TaskStatus::Cancelled, "{id}");
+        }
+        // A second cancel is a no-op, not an error.
+        assert!(!cancel_stale(&store, "root").unwrap());
+    }
+
+    #[test]
+    fn terminal_task_is_left_alone() {
+        let (_dir, store) = temp_store();
+        let mut task = running_task(&store, "done", None);
+        task.status = TaskStatus::Completed;
+        store.save_task(&task).unwrap();
+
+        assert!(!cancel_stale(&store, "done").unwrap());
+        assert_eq!(store.get_task("done").unwrap().unwrap().status, TaskStatus::Completed);
+    }
+
+    #[test]
+    fn stale_cancel_closes_the_pending_approval() {
+        let (_dir, store) = temp_store();
+        let mut task = running_task(&store, "waiting", None);
+        task.status = TaskStatus::WaitingApproval;
+        task.approval_id = Some("approval-1".into());
+        store.save_task(&task).unwrap();
+
+        assert!(cancel_stale(&store, "waiting").unwrap());
+        let stored = store.get_task("waiting").unwrap().unwrap();
+        assert_eq!(stored.status, TaskStatus::Cancelled);
+        assert!(stored.approval_id.is_none());
+    }
+
+    #[test]
+    fn unknown_task_is_reported_instead_of_silently_ignored() {
+        let (_dir, store) = temp_store();
+        let err = cancel_stale(&store, "nope").unwrap_err().to_string();
+        assert!(err.contains("task not found"), "{err}");
+    }
+
+    /// Task control must not start a second runtime when none is listening: the
+    /// old code did, which ran recovery and paused the live instance's tasks.
+    #[tokio::test]
+    async fn resume_without_a_runtime_explains_what_to_do() {
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let mut cfg = AppConfig::default();
+        cfg.api.host = "127.0.0.1".into();
+        cfg.api.port = port;
+
+        let err = resume(&cfg, "task-1").await.unwrap_err().to_string();
+        assert!(err.contains("runtime API is unreachable"), "{err}");
+        assert!(err.contains("davinci serve"), "{err}");
+
+        let err = pause(&cfg, "task-1").await.unwrap_err().to_string();
+        assert!(err.contains("runtime API is unreachable"), "{err}");
+    }
+}
+

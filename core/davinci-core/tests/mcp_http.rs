@@ -104,7 +104,6 @@ async fn streamable_http_mcp_works() {
 /// Used to prove the client reads the reply without waiting for EOF, without
 /// depending on how an HTTP framework buffers its own response body.
 async fn raw_sse_serve(listener: TcpListener) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     loop {
         let Ok((socket, _)) = listener.accept().await else { return };
         tokio::spawn(handle_sse_conn(socket));

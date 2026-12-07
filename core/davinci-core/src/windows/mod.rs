@@ -251,8 +251,11 @@ pub async fn memory_status() -> Value {
     #[cfg(windows)]
     {
         use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        let mut status = MEMORYSTATUSEX::default();
-        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // dwLength must be set before the call; GlobalMemoryStatusEx rejects 0.
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
         unsafe {
             if GlobalMemoryStatusEx(&mut status).is_ok() {
                 return json!({

@@ -1,7 +1,7 @@
 //! Local HTTP API for the DaVinchi Predator Harness runtime. Binds to loopback only.
 
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
