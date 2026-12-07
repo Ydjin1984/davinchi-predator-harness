@@ -180,6 +180,8 @@
               <StackPanel Orientation="Horizontal" Spacing="8">
                 <TextBlock x:Name="ChatSubtitle" Text="Агентный runtime · планирование · инструменты · проверка" Classes="muted" FontSize="11" />
                 <TextBlock x:Name="WorkspaceHint" Text="" Classes="muted" FontSize="10" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="360" ToolTip.Tip="Текущая рабочая папка агента" />
+                <TextBlock x:Name="BranchHint" Text="" FontSize="10" Foreground="#F5C48B" VerticalAlignment="Center" IsVisible="False"
+                           ToolTip.Tip="Сессия продолжается с выбранного сообщения: новые сообщения пойдут в эту ветку. Остальные ветки сохранены." />
               </StackPanel>
             </StackPanel>
             <Button Grid.Column="1" x:Name="WorkspaceButton" Content="📁 Папка" Classes="ghost" Margin="8,0,4,0" VerticalAlignment="Center" Click="OnPickWorkspaceClick" ToolTip.Tip="Выбрать рабочую папку проекта. Агент получит к ней доступ." />

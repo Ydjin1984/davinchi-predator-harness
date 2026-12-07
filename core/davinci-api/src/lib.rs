@@ -339,6 +339,8 @@ struct GeneralConfigBody {
     language: Option<String>,
     full_fs_access: Option<bool>,
     context_files: Option<bool>,
+    /// "fast" or "deep"; remembered for the next chat in the GUI.
+    agent_mode: Option<String>,
 }
 
 async fn put_general_config(State(state): State<AppState>, Json(body): Json<GeneralConfigBody>) -> Result<Json<Value>, ApiError> {
@@ -359,6 +361,11 @@ async fn put_general_config(State(state): State<AppState>, Json(body): Json<Gene
         }
         if let Some(enabled) = body.context_files {
             c.context_files = enabled;
+        }
+        if let Some(mode) = body.agent_mode.as_deref() {
+            if mode == "fast" || mode == "deep" {
+                c.ui.agent_mode = mode.to_string();
+            }
         }
     })?;
     // A new workspace means new AGENTS.md files; drop the mtime cache.
@@ -381,6 +388,7 @@ async fn put_general_config(State(state): State<AppState>, Json(body): Json<Gene
         "full_fs_access": cfg.permissions.full_fs_access,
         "allowed_roots": cfg.permissions.allowed_roots,
         "context_files": cfg.context_files,
+        "agent_mode": cfg.ui.agent_mode,
     })))
 }
 
@@ -549,10 +557,23 @@ async fn steer_task(
         .get_task(&id)?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("task not found: {id}")))?;
     if task.status.is_terminal() {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "task is already finished; send a new message instead".into(),
-        ));
+        // Follow-up: the user sends another message after the task finished.
+        // Starting it here keeps the same session and the same mode instead of
+        // making the client decide between steer and chat.
+        let follow = state
+            .runtime
+            .start_task_mode(
+                Some(task.session_id.clone()),
+                &task.agent_id,
+                body.message.trim(),
+                task.mode,
+            )
+            .await?;
+        return Ok(Json(json!({
+            "ok": true,
+            "follow_up_task": follow.id,
+            "pending": 0,
+        })));
     }
     state.runtime.store.add_steering(&id, body.message.trim())?;
     let pending = state.runtime.store.pending_steering(&id)?;

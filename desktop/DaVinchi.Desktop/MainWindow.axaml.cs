@@ -196,6 +196,7 @@ public partial class MainWindow : Window
         BuildInfoText.Text = $"v{version} · {buildLabel} · Rust core · Avalonia UI";
         AutoApproveCheck.IsCheckedChanged += OnAutoApproveChanged;
         FullFsAccessCheck.IsCheckedChanged += OnFullFsAccessChanged;
+        ModeCombo.SelectionChanged += OnModeChanged;
         Loaded += OnLoaded;
         Closing += OnClosing;
         AgentCombo.SelectionChanged += (_, _) => UpdateModelBadge();
@@ -661,6 +662,8 @@ public partial class MainWindow : Window
                 _draftChat = true;
                 MessagesPanel.Children.Clear();
                 ChatTitle.Text = "Новый диалог";
+                BranchHint.IsVisible = false;
+                BranchHint.Text = "";
                 ClearToolState();
                 SetTaskStatus("IDLE");
             }
@@ -712,6 +715,9 @@ public partial class MainWindow : Window
             var agentId = S(session, "agent_id", "orchestrator");
             SelectComboByTag(AgentCombo, agentId);
             UpdateModelBadge();
+            var head = S(session, "head_message_id");
+            BranchHint.IsVisible = !string.IsNullOrEmpty(head);
+            BranchHint.Text = string.IsNullOrEmpty(head) ? "" : "⟂ ветка от выбранного сообщения";
         }
         MessagesPanel.Children.Clear();
         _transcript.Clear();
@@ -949,6 +955,8 @@ public partial class MainWindow : Window
         MessagesPanel.Children.Clear();
         ChatTitle.Text = "Новый диалог";
         ChatSubtitle.Text = "Агентный runtime · планирование · инструменты · проверка";
+        BranchHint.IsVisible = false;
+        BranchHint.Text = "";
         ClearToolState();
         ResetPlanCard();
         RenderTaskQueue();
@@ -3489,6 +3497,12 @@ public partial class MainWindow : Window
         {
             ContextFilesCheck.IsChecked = ctxFiles.GetBoolean();
         }
+        if (cfg.TryGetProperty("ui", out var uiCfg)
+            && uiCfg.TryGetProperty("agent_mode", out var agentMode)
+            && agentMode.ValueKind == JsonValueKind.String)
+        {
+            ModeCombo.SelectedIndex = agentMode.GetString() == "fast" ? 1 : 0;
+        }
         if (cfg.TryGetProperty("permissions", out var permissions))
         {
             if (permissions.TryGetProperty("auto_approve_tools", out var auto)
@@ -3503,6 +3517,21 @@ public partial class MainWindow : Window
             _suppressFullFsToggle = false;
         }
         UpdateWorkspaceHint();
+    }
+
+    /// <summary>The chosen task mode is remembered for the next chat.</summary>
+    private async void OnModeChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (_api == null) return;
+        var mode = (ModeCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "deep";
+        try
+        {
+            await _api.PutAsync("/api/config/general", new { agent_mode = mode });
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("ERROR", "save agent mode failed", ex);
+        }
     }
 
     private async void OnSettingsSaveClick(object? sender, RoutedEventArgs e)

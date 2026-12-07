@@ -142,6 +142,13 @@ pub struct UiConfig {
     pub accent: String,
     pub minimize_to_tray: bool,
     pub notify_on_complete: bool,
+    /// Default task mode chosen in the chat header: "deep" or "fast".
+    #[serde(default = "default_agent_mode")]
+    pub agent_mode: String,
+}
+
+fn default_agent_mode() -> String {
+    "deep".into()
 }
 
 impl Default for UiConfig {
@@ -152,6 +159,7 @@ impl Default for UiConfig {
             accent: "#E11D2E".into(),
             minimize_to_tray: true,
             notify_on_complete: true,
+            agent_mode: "deep".into(),
         }
     }
 }
