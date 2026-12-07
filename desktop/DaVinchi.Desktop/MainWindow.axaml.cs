@@ -64,12 +64,30 @@ public partial class MainWindow : Window
     private bool _sidebarCollapsed;
     private readonly List<string> _transcript = new();
 
+    // Sections: a single settings menu replaces the old button grid in the
+    // sidebar and the horizontal tab strip in the centre.
+    private readonly Dictionary<string, (string Title, string Subtitle, int Index)> _sections = new();
+    private readonly Dictionary<string, MenuItem> _sectionMenus = new();
+    private readonly Dictionary<string, string> _sectionGlyphs = new();
+    private string _activeSection = "chat";
+
+    // Task queue of the selected session, shown under the session list.
+    private readonly List<JsonElement> _allTasks = new();
+    private readonly Dictionary<string, Border> _taskMarkers = new();
+    private DispatcherTimer? _queueTimer;
+
+    // Chat stream: follow new output only while the user is at the bottom.
+    private bool _stickToBottom = true;
+    private string _lastShownAssistant = "";
+    private readonly HashSet<string> _seenMessageIds = new();
+    private Border? _planCard;
+    private StackPanel? _planStack;
+
     // Action feed: one card per tool call plus short notes for task boundaries.
     private readonly List<ActionCard> _actions = new();
     private readonly Dictionary<string, ActionCard> _actionCards = new();
     private readonly HashSet<string> _usedSkills = new();
     private readonly List<string> _availableSkills = new();
-    private bool _actionsExpanded;
     private bool _replayingActions;
     private (long Input, long Output) _lastUsage;
     private long _lastContextTotal;
@@ -127,6 +145,13 @@ public partial class MainWindow : Window
         public SelectableTextBlock ArgsText = null!;
         public TextBlock ResultTitle = null!;
         public SelectableTextBlock ResultText = null!;
+        // Approval is answered on the card itself, next to the call it blocks.
+        public string ApprovalId = "";
+        public TextBlock ApprovalText = null!;
+        public StackPanel ApprovalRow = null!;
+        public bool Waiting;
+        // A stored request of a finished task: shown as history, not as a prompt.
+        public bool Archived;
     }
 
     public MainWindow()
@@ -137,6 +162,13 @@ public partial class MainWindow : Window
         DebugLog.Init(logDir);
         DebugLog.Write("INFO", "MainWindow constructing");
         InitializeComponent();
+        InitSections();
+        _queueTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+        _queueTimer.Tick += async (_, _) =>
+        {
+            _queueTimer!.Stop();
+            await LoadTaskQueueAsync();
+        };
         _deltaTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
         _deltaTimer.Tick += (_, _) => FlushAssistantDelta();
         _actionTicker = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
@@ -382,6 +414,10 @@ public partial class MainWindow : Window
                     AppendAssistant(S(data, "delta"));
                 break;
             case "message.completed":
+                // A reconnected runtime may replay the same message; the id
+                // keeps the block from being drawn twice.
+                var messageId = S(data, "message_id");
+                if (!string.IsNullOrEmpty(messageId) && !_seenMessageIds.Add(messageId)) break;
                 if (data.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String)
                     SetAssistantText(c.GetString() ?? "");
                 break;
@@ -409,25 +445,48 @@ public partial class MainWindow : Window
                 }
                 break;
             case "task.created":
+                AddTaskMarker(taskId ?? "", SplitAttachments(S(data, "goal")).Body);
                 AddActionNote($"{DateTime.Now:HH:mm:ss}  ▶ задача запущена", "#7C8AA0");
+                DebounceQueueRefresh();
                 break;
             case "approval.requested":
-                AddActionNote($"{DateTime.Now:HH:mm:ss}  ⏸ подтверждение: {S(data, "tool")}", "#F59E0B");
+                ShowApprovalCard(data, DateTime.Now.ToString("HH:mm:ss"));
                 _approvalId = S(data, "approval_id");
                 ApprovalText.Text = $"Инструмент: {S(data, "tool")}\n{S(data, "reason")}\nАргументы: {Shorten(data.TryGetProperty("arguments", out var ar) ? ar.ToString() : "", 500)}";
                 ApprovalPanel.IsVisible = true;
+                DebounceQueueRefresh();
+                break;
+            case "approval.resolved":
+                var resolvedId = S(data, "approval_id");
+                if (!string.IsNullOrEmpty(resolvedId))
+                    ResolveApprovalCardFromHistory(resolvedId, IsTrue(data, "approved"));
+                else
+                    foreach (var waiting in _actions.Where(c => c.Waiting))
+                    {
+                        waiting.Waiting = false;
+                        waiting.ApprovalRow.IsVisible = false;
+                        RefreshActionVisuals(waiting);
+                    }
+                if (_approvalId == resolvedId) { ApprovalPanel.IsVisible = false; _approvalId = null; }
                 break;
             case "task.status":
                 SetTaskStatus(S(data, "status"));
+                DebounceQueueRefresh();
                 break;
             case "task.completed":
                 AddActionNote($"{DateTime.Now:HH:mm:ss}  ✓ задача завершена", "#34D399");
                 SetTaskStatus("COMPLETED");
-                SetAssistantText(S(data, "result"));
+                // The last message.completed already rendered this answer; adding
+                // it again would duplicate the final block.
+                var resultText = S(data, "result");
+                if (!string.IsNullOrWhiteSpace(resultText)
+                    && !string.Equals(resultText.Trim(), _lastShownAssistant.Trim(), StringComparison.Ordinal))
+                    SetAssistantText(resultText);
                 FinishStreaming();
                 _ = LoadTasksAsync();
                 _ = LoadSessionsAsync();
                 _ = RefreshStateAsync();
+                DebounceQueueRefresh();
                 break;
             case "task.failed":
                 AddActionNote($"{DateTime.Now:HH:mm:ss}  ✕ ошибка: {Shorten(S(data, "error"), 160)}", "#F87171");
@@ -520,17 +579,14 @@ public partial class MainWindow : Window
     {
         if (_suppressSessionSelection) return;
         if (SessionsList.SelectedItem is not ListBoxItem item || item.Tag is not string id) return;
-        if (_streaming)
-        {
-            // Keep the list in sync with what is actually on screen.
-            _suppressSessionSelection = true;
-            try { /* selection is restored below when the task finishes */ }
-            finally { _suppressSessionSelection = false; }
-            return;
-        }
+        // Switching away from a running task is allowed: the stream of the old
+        // task is detached and its history is reloaded when it is reopened.
         try
         {
             await OpenSessionAsync(id);
+            // Picking a session always lands on its chat, even when a settings
+            // section is open at that moment.
+            ShowChat();
         }
         catch (Exception ex)
         {
@@ -567,25 +623,17 @@ public partial class MainWindow : Window
         _assistantBubble = null;
         ClearPendingAttachments();
         ResetConversationMetrics();
-        TaskGoalText.Text = "Нет активной задачи";
         SetTaskStatus("IDLE");
-        PlanList.Children.Clear();
-        PlanBlock.IsVisible = false;
-        ClearActivityFeed();
+        ClearToolState();
         ApprovalPanel.IsVisible = false;
         _approvalId = null;
-        if (detail.TryGetProperty("messages", out var messages) && messages.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var m in messages.EnumerateArray())
-            {
-                var role = S(m, "role");
-                // Tool traffic lives in the action feed, not in the chat.
-                if (role == "tool") continue;
-                AddMessageBubble(role, S(m, "content"));
-            }
-        }
-        await LoadSessionActivityAsync(id);
-        ScrollToEnd();
+        _seenMessageIds.Clear();
+        // Tasks first: the timeline reattaches a still-running task of this
+        // session. Then messages and tool events are merged into one ordered
+        // timeline, so a reopened session shows actions where they happened.
+        await LoadTaskQueueAsync();
+        await LoadSessionTimelineAsync(id);
+        ScrollToEnd(force: true);
     }
 
     private async void OnSendClick(object? sender, RoutedEventArgs e) => await SendAsync();
@@ -685,8 +733,7 @@ public partial class MainWindow : Window
             StartAssistantBubble();
             _approvalId = null;
             ApprovalPanel.IsVisible = false;
-            PlanList.Children.Clear();
-            PlanBlock.IsVisible = false;
+            ResetPlanCard();
             SetTaskStatus("PLANNING");
             _streaming = true;
             SendButton.IsEnabled = false;
@@ -697,8 +744,6 @@ public partial class MainWindow : Window
             {
                 _taskId = S(task, "id");
                 DebugLog.Write("INFO", $"Task started: {_taskId} session={_sessionId}");
-                var goal = SplitAttachments(S(task, "goal", text)).Body;
-                TaskGoalText.Text = Shorten(string.IsNullOrWhiteSpace(goal) ? text : goal, 240);
                 TopTaskText.Text = "task " + _taskId[..8];
                 UpdateTaskHeader(task);
             }
@@ -769,10 +814,9 @@ public partial class MainWindow : Window
         MessagesPanel.Children.Clear();
         ChatTitle.Text = "Новый диалог";
         ChatSubtitle.Text = "Агентный runtime · планирование · инструменты · проверка";
-        PlanList.Children.Clear();
-        PlanBlock.IsVisible = false;
-        ClearActivityFeed();
-        TaskGoalText.Text = "Нет активной задачи";
+        ClearToolState();
+        ResetPlanCard();
+        RenderTaskQueue();
         SetTaskStatus("IDLE");
         ApprovalPanel.IsVisible = false;
         SendButton.IsEnabled = true;
@@ -812,6 +856,27 @@ public partial class MainWindow : Window
         MetricTotals.Text = "—";
         _lastUsage = (0, 0);
         _lastContextTotal = 0;
+    }
+
+    /// <summary>
+    /// Ends the current assistant text block so later text appears after the
+    /// tool card that is being inserted right now, not above it.
+    /// </summary>
+    private void CommitAssistantBlock()
+    {
+        if (_assistantBubble == null && _assistantText == null && _assistantRaw.Length == 0) return;
+        FlushAssistantDelta();
+        if (!string.IsNullOrWhiteSpace(_assistantRaw))
+            _transcript.Add("DAVINCHI PREDATOR · AGENT:\n" + _assistantRaw);
+        else if (_assistantBubble != null)
+            // The placeholder bubble opened before the first token stays empty
+            // when the model answers only with a tool call.
+            MessagesPanel.Children.Remove(_assistantBubble);
+        _lastShownAssistant = _assistantRaw;
+        _assistantBubble = null;
+        _assistantText = null;
+        _assistantRaw = "";
+        _assistantCommitted = true;
     }
 
     private void StartAssistantBubble()
@@ -1362,11 +1427,11 @@ public partial class MainWindow : Window
             FontSize = 9,
             Foreground = Brush.Parse(color),
             TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(4, 0, 4, 6)
+            Margin = new Thickness(4, 0, 4, 8)
         };
-        ActivityFeed.Children.Add(note);
-        ActivityEmpty.IsVisible = false;
-        if (!_replayingActions) ScrollActionsEnd();
+        CommitAssistantBlock();
+        MessagesPanel.Children.Add(note);
+        if (!_replayingActions) ScrollToEnd();
     }
 
     private ActionCard AddActionCard(string callId, string tool, string argsJson, long argTokens)
@@ -1471,16 +1536,41 @@ public partial class MainWindow : Window
             }
         };
 
+        card.ApprovalText = new TextBlock
+        {
+            FontSize = 10,
+            Foreground = Brush.Parse("#F5C48B"),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 6, 0, 4),
+            IsVisible = false
+        };
+        card.ApprovalRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            Margin = new Thickness(0, 0, 0, 4),
+            IsVisible = false
+        };
+        var allowButton = new Button { Content = "Разрешить", FontSize = 10, Padding = new Thickness(10, 4) };
+        allowButton.Classes.Add("accent");
+        var denyButton = new Button { Content = "Отклонить", FontSize = 10, Padding = new Thickness(10, 4) };
+        allowButton.Click += async (_, _) => await ResolveApprovalByIdAsync(card.ApprovalId, true);
+        denyButton.Click += async (_, _) => await ResolveApprovalByIdAsync(card.ApprovalId, false);
+        card.ApprovalRow.Children.Add(allowButton);
+        card.ApprovalRow.Children.Add(denyButton);
+
         var stack = new StackPanel { Spacing = 0 };
         stack.Children.Add(headerGrid);
         stack.Children.Add(card.Summary);
         stack.Children.Add(card.Meta);
         stack.Children.Add(card.Preview);
+        stack.Children.Add(card.ApprovalText);
+        stack.Children.Add(card.ApprovalRow);
         stack.Children.Add(card.Body);
 
         card.Root = new Border { Classes = { "action" }, Child = stack };
-        ActivityFeed.Children.Add(card.Root);
-        ActivityEmpty.IsVisible = false;
+        CommitAssistantBlock();
+        MessagesPanel.Children.Add(card.Root);
         _actions.Add(card);
         if (!string.IsNullOrEmpty(callId)) _actionCards[callId] = card;
 
@@ -1488,9 +1578,9 @@ public partial class MainWindow : Window
         card.Summary.IsVisible = !string.IsNullOrWhiteSpace(card.Summary.Text);
         card.ArgsText.Text = Shorten(PrettyJson(card.Args), 6000);
         RefreshActionVisuals(card);
-        SetActionExpanded(card, _actionsExpanded);
+        SetActionExpanded(card, false);
         if (tool == "skill_read") NoteSkillFromArgs(card.Args);
-        if (!_replayingActions) ScrollActionsEnd();
+        if (!_replayingActions) ScrollToEnd();
         return card;
     }
 
@@ -1503,6 +1593,28 @@ public partial class MainWindow : Window
             : "";
         var argTokens = (long)Num(data, "arguments_tokens");
         if (argTokens <= 0) argTokens = EstimateTokensLocal(argsJson);
+
+        // An approved call is announced by approval.requested first: that card
+        // already exists, so the same call must update it instead of adding a
+        // second card for one tool call.
+        if (!string.IsNullOrEmpty(callId) && _actionCards.TryGetValue(callId, out var existing))
+        {
+            existing.Waiting = false;
+            existing.Finished = false;
+            existing.ApprovalRow.IsVisible = false;
+            if (!string.IsNullOrWhiteSpace(existing.ApprovalText.Text))
+                existing.ApprovalText.Text = "Разрешено пользователем. Выполняется…";
+            if (string.IsNullOrWhiteSpace(existing.Args) && !string.IsNullOrWhiteSpace(argsJson))
+            {
+                existing.Args = argsJson;
+                existing.ArgsText.Text = Shorten(PrettyJson(argsJson), 6000);
+                existing.Summary.Text = ActionSummary(tool, argsJson);
+                existing.Summary.IsVisible = !string.IsNullOrWhiteSpace(existing.Summary.Text);
+            }
+            RefreshActionVisuals(existing);
+            if (!_replayingActions) ScrollToEnd();
+            return;
+        }
         AddActionCard(callId, tool, argsJson, argTokens);
     }
 
@@ -1523,9 +1635,11 @@ public partial class MainWindow : Window
         card.ResultText.Text = Shorten(card.Output, 6000);
         card.ResultTitle.IsVisible = !string.IsNullOrWhiteSpace(card.Output);
         card.Preview.Text = ActionResultPreview(card.Output);
+        card.Waiting = false;
+        card.ApprovalRow.IsVisible = false;
         RefreshActionVisuals(card);
         SetActionExpanded(card, card.Expanded);
-        if (!_replayingActions) ScrollActionsEnd();
+        if (!_replayingActions) ScrollToEnd();
     }
 
     private void ResultActionFromEvent(JsonElement data)
@@ -1544,9 +1658,11 @@ public partial class MainWindow : Window
         card.ResultText.Text = Shorten(card.Output, 6000);
         card.ResultTitle.IsVisible = !string.IsNullOrWhiteSpace(card.Output);
         card.Preview.Text = ActionResultPreview(card.Output);
+        card.Waiting = false;
+        card.ApprovalRow.IsVisible = false;
         RefreshActionVisuals(card);
         SetActionExpanded(card, card.Expanded);
-        if (!_replayingActions) ScrollActionsEnd();
+        if (!_replayingActions) ScrollToEnd();
     }
 
     private static string ActionResultPreview(string? output)
@@ -1566,15 +1682,21 @@ public partial class MainWindow : Window
         card.Root.Classes.Remove("running");
         card.Root.Classes.Remove("ok");
         card.Root.Classes.Remove("error");
-        if (!card.Finished) card.Root.Classes.Add("running");
+        card.Root.Classes.Remove("waiting");
+        if (card.Waiting || (card.Archived && !card.Finished)) card.Root.Classes.Add("waiting");
+        else if (!card.Finished) card.Root.Classes.Add("running");
         else if (card.IsError) card.Root.Classes.Add("error");
         else card.Root.Classes.Add("ok");
 
-        var glyph = !card.Finished ? "⏳" : card.IsError ? "✕" : "✓";
+        var glyph = card.Waiting ? "⏸" : card.Archived && !card.Finished ? "⏸" : !card.Finished ? "⏳" : card.IsError ? "✕" : "✓";
         card.Header.Text = glyph + "  " + card.Tool;
-        card.Header.Foreground = !card.Finished
-            ? Brush.Parse("#60A5FA")
-            : card.IsError ? Brush.Parse("#F87171") : Brush.Parse("#34D399");
+        card.Header.Foreground = card.Waiting
+            ? Brush.Parse("#F5C48B")
+            : card.Archived && !card.Finished
+                ? Brush.Parse("#8D97AA")
+            : !card.Finished
+                ? Brush.Parse("#60A5FA")
+                : card.IsError ? Brush.Parse("#F87171") : Brush.Parse("#34D399");
         card.Duration.Text = card.Finished ? ActionDuration(card.LatencyMs) : "0.0 s";
 
         var parts = new List<string>();
@@ -1583,7 +1705,17 @@ public partial class MainWindow : Window
         if (card.ContextTotal > 0) parts.Add($"ctx {card.ContextTotal:N0}");
         if (card.ResultTokens > 0) parts.Add($"рез {card.ResultTokens:N0}");
         if (card.ArgTokens > 0) parts.Add($"арг {card.ArgTokens:N0}");
-        card.Meta.Text = parts.Count > 0 ? string.Join("  ·  ", parts) : (card.Finished ? "без токенов" : "выполняется…");
+        // The runtime truncates long tool output and marks the cut with an
+        // ellipsis; the card must say that the text is not complete.
+        if (card.Output.Length >= 1900 && card.Output.EndsWith("…", StringComparison.Ordinal))
+            parts.Add("вывод обрезан");
+        var pending = card.Waiting || (card.Archived && !card.Finished);
+        card.Meta.Text = card.Waiting
+            ? "ждёт подтверждения пользователя"
+            : card.Archived && !card.Finished
+                ? "подтверждение запрошено (история)"
+                : parts.Count > 0 ? string.Join("  ·  ", parts) : (card.Finished ? "без токенов" : "выполняется…");
+        if (pending) card.Duration.Text = "";
     }
 
     private void SetActionExpanded(ActionCard card, bool expanded)
@@ -1602,37 +1734,18 @@ public partial class MainWindow : Window
         }
     }
 
-    private void ClearActivityFeed()
+    /// <summary>Drop per-conversation tool state; the chat itself is cleared by the caller.</summary>
+    private void ClearToolState()
     {
         _actions.Clear();
         _actionCards.Clear();
-        ActivityFeed.Children.Clear();
-        ActivityEmpty.IsVisible = true;
+        _taskMarkers.Clear();
+        _planCard = null;
+        _planStack = null;
         _usedSkills.Clear();
         _lastUsage = (0, 0);
         _lastContextTotal = 0;
         RenderSkillChips();
-    }
-
-    private void ScrollActionsEnd()
-    {
-        if (ActivityFeed.Children.Count == 0) return;
-        // Scroll after the new card has been measured; a synchronous call runs
-        // before layout and leaves the fresh action just below the viewport.
-        Dispatcher.UIThread.Post(() => ActivityScroll.ScrollToEnd(), DispatcherPriority.Background);
-    }
-
-    private void OnToggleActionsClick(object? sender, RoutedEventArgs e)
-    {
-        _actionsExpanded = !_actionsExpanded;
-        foreach (var card in _actions) SetActionExpanded(card, _actionsExpanded);
-        SetStatus(_actionsExpanded ? "Лента действий развёрнута." : "Лента действий свёрнута.");
-    }
-
-    private void OnClearActionsClick(object? sender, RoutedEventArgs e)
-    {
-        ClearActivityFeed();
-        SetStatus("Лента действий очищена.");
     }
 
     private void NoteSkillFromArgs(string argsJson)
@@ -1751,88 +1864,210 @@ public partial class MainWindow : Window
         catch (Exception ex) { DebugLog.Write("ERROR", "Load MCP summary failed", ex); }
     }
 
-    private async Task LoadSessionActivityAsync(string id)
+    /// <summary>
+    /// Rebuilds one ordered timeline for a session: chat messages, tool calls
+    /// and task events merged by their runtime timestamps. Older sessions that
+    /// stored only messages degrade to the message list they always had.
+    /// </summary>
+    private async Task LoadSessionTimelineAsync(string id)
     {
         if (_api == null) return;
-        ClearActivityFeed();
         try
         {
-            var doc = await _api.GetAsync($"/api/sessions/{id}/events?limit=4000");
-            if (!doc.TryGetProperty("events", out var events) || events.ValueKind != JsonValueKind.Array)
-            {
-                ActivityEmpty.IsVisible = true;
-                return;
-            }
-            _replayingActions = true;
-            foreach (var ev in events.EnumerateArray())
-            {
-                var kind = S(ev, "kind");
-                var data = ev.ValueKind == JsonValueKind.Object && ev.TryGetProperty("data", out var d) ? d : default;
-                var created = S(ev, "created_at");
-                var at = TimeLabel(created);
-                switch (kind)
+            var sessionTask = _api.GetAsync($"/api/sessions/{id}");
+            var eventsTask = _api.GetAsync($"/api/sessions/{id}/events?limit=4000");
+            await Task.WhenAll(sessionTask, eventsTask);
+            var session = sessionTask.Result;
+            var eventsDoc = eventsTask.Result;
+
+            var items = new List<(DateTimeOffset At, int Order, string Kind, string TaskId, JsonElement Data)>();
+            var order = 0;
+            if (session.TryGetProperty("messages", out var messages) && messages.ValueKind == JsonValueKind.Array)
+                foreach (var m in messages.EnumerateArray())
                 {
-                    case "context.usage":
-                        if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("report", out var rep))
-                        {
-                            _lastContextTotal = (long)Num(rep, "total_tokens");
-                            UpdateContext(rep);
-                        }
-                        break;
-                    case "task.usage":
-                        _lastUsage = ((long)Num(data, "input_tokens"), (long)Num(data, "output_tokens"));
-                        UpdateUsage(data);
+                    var role = S(m, "role");
+                    if (role == "tool") continue;
+                    items.Add((ParseTimestamp(S(m, "created_at")), order++, "message", S(m, "task_id"), m));
+                }
+            if (eventsDoc.TryGetProperty("events", out var events) && events.ValueKind == JsonValueKind.Array)
+                foreach (var ev in events.EnumerateArray())
+                {
+                    var kind = S(ev, "kind");
+                    if (kind is "message.delta" or "message.completed" or "task.usage" or "context.usage"
+                        or "task.iteration" or "task.recovered" or "system.notify")
+                        continue;
+                    var data = ev.ValueKind == JsonValueKind.Object && ev.TryGetProperty("data", out var d) ? d : default;
+                    items.Add((ParseTimestamp(S(ev, "created_at")), order++, kind, S(ev, "task_id"), data));
+                }
+
+            items.Sort((a, b) =>
+            {
+                var cmp = a.At.CompareTo(b.At);
+                return cmp != 0 ? cmp : a.Order.CompareTo(b.Order);
+            });
+
+            _replayingActions = true;
+            _planCard = null;
+            _planStack = null;
+            // Only a task that still waits for approval gets live buttons; a
+            // stored request from a finished task is history, not a prompt.
+            var waitingTasks = new HashSet<string>(_allTasks
+                .Where(t => S(t, "status") == "WAITING_APPROVAL")
+                .Select(t => S(t, "id")));
+            foreach (var item in items)
+            {
+                var at = item.At.ToLocalTime().ToString("HH:mm:ss");
+                switch (item.Kind)
+                {
+                    case "message":
+                        AddMessageBubble(S(item.Data, "role"), S(item.Data, "content"));
                         break;
                     case "tool.started":
-                        AddActionFromEvent(data);
+                        AddActionFromEvent(item.Data);
                         break;
                     case "tool.finished":
-                        FinishActionFromEvent(data);
+                        FinishActionFromEvent(item.Data);
                         break;
                     case "tool.result":
-                        ResultActionFromEvent(data);
+                        ResultActionFromEvent(item.Data);
                         break;
                     case "task.plan":
-                        if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("plan", out var plan)) RenderPlan(plan);
+                        if (item.Data.ValueKind == JsonValueKind.Object && item.Data.TryGetProperty("plan", out var plan))
+                            RenderPlan(plan);
                         break;
                     case "task.created":
-                        var restoredGoal = SplitAttachments(S(data, "goal", "Задача")).Body;
-                        TaskGoalText.Text = Shorten(string.IsNullOrWhiteSpace(restoredGoal) ? "Задача" : restoredGoal, 240);
+                        var restoredGoal = SplitAttachments(S(item.Data, "goal", "Задача")).Body;
+                        AddTaskMarker(item.TaskId, restoredGoal);
                         AddActionNote($"{at}  ▶ задача запущена", "#7C8AA0");
                         break;
                     case "task.completed":
                         AddActionNote($"{at}  ✓ задача завершена", "#34D399");
-                        SetTaskStatus("COMPLETED");
                         break;
                     case "task.failed":
-                        AddActionNote($"{at}  ✕ ошибка: {Shorten(S(data, "error"), 160)}", "#F87171");
-                        SetTaskStatus("FAILED");
+                        AddActionNote($"{at}  ✕ ошибка: {Shorten(S(item.Data, "error"), 160)}", "#F87171");
                         break;
                     case "task.blocked":
-                        AddActionNote($"{at}  ⛔ {Shorten(S(data, "reason"), 160)}", "#F59E0B");
-                        SetTaskStatus("BLOCKED");
+                        AddActionNote($"{at}  ⛔ {Shorten(S(item.Data, "reason"), 160)}", "#F59E0B");
                         break;
                     case "task.cancelled":
                         AddActionNote($"{at}  ■ задача остановлена", "#F59E0B");
-                        SetTaskStatus("CANCELLED");
                         break;
                     case "approval.requested":
-                        AddActionNote($"{at}  ⏸ подтверждение: {S(data, "tool")}", "#F59E0B");
+                        ShowApprovalCard(item.Data, at, waitingTasks.Contains(item.TaskId));
+                        break;
+                    case "approval.resolved":
+                        ResolveApprovalCardFromHistory(S(item.Data, "approval_id"), IsTrue(item.Data, "approved"));
                         break;
                 }
+            }
+
+            // Reattach a task that is still running in this session, so live
+            // events keep flowing into the reopened chat.
+            var active = _allTasks.FirstOrDefault(t =>
+                S(t, "session_id") == id &&
+                S(t, "status") is "CREATED" or "PLANNING" or "RUNNING" or "VERIFYING" or "WAITING_APPROVAL");
+            if (!active.Equals(default(JsonElement)))
+            {
+                _taskId = S(active, "id");
+                _streaming = S(active, "status") is not "WAITING_APPROVAL";
+                SendButton.IsEnabled = !_streaming;
+                StopButton.IsEnabled = true;
+                UpdateTaskHeader(active);
+                TopTaskText.Text = "task " + _taskId[..Math.Min(8, _taskId.Length)];
             }
         }
         catch (Exception ex)
         {
-            DebugLog.Write("ERROR", "Load session activity failed", ex);
+            DebugLog.Write("ERROR", "Load session timeline failed", ex);
         }
         finally
         {
             _replayingActions = false;
-            ActivityEmpty.IsVisible = ActivityFeed.Children.Count == 0;
-            ScrollActionsEnd();
+            RenderTaskQueue();
         }
     }
+
+    private static DateTimeOffset ParseTimestamp(string iso) =>
+        DateTimeOffset.TryParse(iso, out var dt) ? dt : DateTimeOffset.MinValue;
+
+    /// <summary>A task marker in the chat gives the queue row a scroll target.</summary>
+    private void AddTaskMarker(string taskId, string goal)
+    {
+        if (string.IsNullOrEmpty(taskId) || _taskMarkers.ContainsKey(taskId)) return;
+        var marker = new Border
+        {
+            Background = Brush.Parse("#0F141B"),
+            BorderBrush = Brush.Parse("#223044"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(10, 7),
+            Margin = new Thickness(0, 0, 0, 8),
+            Child = new StackPanel
+            {
+                Spacing = 2,
+                Children =
+                {
+                    new TextBlock
+                    {
+                        Text = "ЗАДАЧА · " + Shorten(string.IsNullOrWhiteSpace(goal) ? "без описания" : goal, 180),
+                        FontSize = 11,
+                        FontWeight = FontWeight.SemiBold,
+                        TextWrapping = TextWrapping.Wrap,
+                        Foreground = Brush.Parse("#C8D0DC")
+                    },
+                    new TextBlock { Text = "id " + Shorten(taskId, 12), FontSize = 9, Foreground = Brush.Parse("#667085") }
+                }
+            }
+        };
+        CommitAssistantBlock();
+        MessagesPanel.Children.Add(marker);
+        _taskMarkers[taskId] = marker;
+    }
+
+    /// <summary>Approval is requested before tool.started: create or reuse the call card.</summary>
+    private void ShowApprovalCard(JsonElement data, string at, bool interactive = true)
+    {
+        var callId = S(data, "call_id");
+        var tool = S(data, "tool", "tool");
+        var reason = S(data, "reason");
+        if (string.IsNullOrEmpty(callId) || !_actionCards.TryGetValue(callId, out var card))
+        {
+            var args = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("arguments", out var a)
+                ? a.GetRawText()
+                : "";
+            card = AddActionCard(callId, tool, args, EstimateTokensLocal(args));
+        }
+        card.ApprovalId = S(data, "approval_id");
+        card.Waiting = interactive;
+        card.Archived = !interactive;
+        card.ApprovalText.Text = (string.IsNullOrWhiteSpace(reason)
+            ? "Требуется подтверждение: " + tool
+            : "Требуется подтверждение: " + reason) + (interactive ? "" : " (история)");
+        card.ApprovalText.IsVisible = true;
+        card.ApprovalRow.IsVisible = interactive;
+        RefreshActionVisuals(card);
+        AddActionNote($"{at}  ⏸ подтверждение: {tool}", "#F59E0B");
+    }
+
+    /// <summary>
+    /// A stored approval that was already answered must not look like it is
+    /// still waiting: the card loses its buttons when the history says so.
+    /// </summary>
+    private void ResolveApprovalCardFromHistory(string approvalId, bool approved)
+    {
+        if (string.IsNullOrEmpty(approvalId)) return;
+        foreach (var card in _actions.Where(c => c.ApprovalId == approvalId))
+        {
+            card.Waiting = false;
+            card.ApprovalRow.IsVisible = false;
+            card.ApprovalText.IsVisible = true;
+            card.ApprovalText.Text = approved ? "Разрешено пользователем." : "Отклонено пользователем.";
+            RefreshActionVisuals(card);
+        }
+    }
+
+    private static bool IsTrue(JsonElement e, string prop) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.True;
 
     private static string TimeLabel(string iso)
     {
@@ -1887,8 +2122,6 @@ public partial class MainWindow : Window
 
     private void UpdateTaskHeader(JsonElement task)
     {
-        var goal = SplitAttachments(S(task, "goal", TaskGoalText.Text ?? "")).Body;
-        TaskGoalText.Text = Shorten(string.IsNullOrWhiteSpace(goal) ? TaskGoalText.Text ?? "" : goal, 240);
         var status = S(task, "status");
         if (!string.IsNullOrEmpty(status)
             && !(status == "CREATED"
@@ -1899,11 +2132,28 @@ public partial class MainWindow : Window
             MetricTotals.Text = $"{it.GetInt64()} / {ot.GetInt64()}";
     }
 
+    /// <summary>
+    /// The plan is part of the conversation: one card that is updated in place
+    /// instead of a sidebar block that disappears with the action feed.
+    /// </summary>
     private void RenderPlan(JsonElement plan)
     {
-        PlanList.Children.Clear();
-        PlanBlock.IsVisible = plan.ValueKind == JsonValueKind.Array && plan.GetArrayLength() > 0;
-        if (plan.ValueKind != JsonValueKind.Array) return;
+        if (plan.ValueKind != JsonValueKind.Array || plan.GetArrayLength() == 0)
+        {
+            ResetPlanCard();
+            return;
+        }
+        if (_planCard == null || _planStack == null)
+        {
+            _planStack = new StackPanel { Spacing = 3 };
+            var inner = new StackPanel { Spacing = 4 };
+            inner.Children.Add(new TextBlock { Text = "ПЛАН", FontSize = 9, Foreground = Brush.Parse("#8D97AA") });
+            inner.Children.Add(_planStack);
+            _planCard = new Border { Classes = { "toolcard" }, Child = inner };
+            CommitAssistantBlock();
+            MessagesPanel.Children.Add(_planCard);
+        }
+        _planStack.Children.Clear();
         foreach (var step in plan.EnumerateArray())
         {
             var status = S(step, "status");
@@ -1922,7 +2172,7 @@ public partial class MainWindow : Window
                 "failed" => "#F87171",
                 _ => "#667085"
             };
-            PlanList.Children.Add(new TextBlock
+            _planStack.Children.Add(new TextBlock
             {
                 Text = $"{icon}  {S(step, "title")}",
                 FontSize = 12,
@@ -1930,6 +2180,14 @@ public partial class MainWindow : Window
                 TextWrapping = TextWrapping.Wrap
             });
         }
+        if (!_replayingActions) ScrollToEnd();
+    }
+
+    private void ResetPlanCard()
+    {
+        if (_planCard != null) MessagesPanel.Children.Remove(_planCard);
+        _planCard = null;
+        _planStack = null;
     }
 
     private void UpdateUsage(JsonElement data)
@@ -2046,60 +2304,108 @@ public partial class MainWindow : Window
             : "Панель сессий развёрнута.");
     }
 
+    private void InitSections()
+    {
+        void Add(string key, string glyph, string title, string subtitle, int index, MenuItem menu)
+        {
+            _sections[key] = (title, subtitle, index);
+            _sectionGlyphs[key] = glyph;
+            _sectionMenus[key] = menu;
+        }
+
+        // The chat is the working screen; every other entry swaps the centre
+        // pane of the same window. There is exactly one navigation surface.
+        Add("chat", "◈", "Чат", "Диалог выбранной сессии", -1, MenuChat);
+        Add("tasks", "▤", "Задачи", "Состояние, план, отмена и продолжение задач", 0, MenuTasks);
+        Add("memory", "◉", "Память", "FTS + семантический поиск, доверие и происхождение", 1, MenuMemory);
+        Add("mcp", "⬡", "MCP", "STDIO, Streamable HTTP и SSE", 2, MenuMcp);
+        Add("tools", "⌘", "Инструменты", "Схемы, политика разрешений и источники", 3, MenuTools);
+        Add("agents", "◫", "Агенты", "Профили, модели и лимиты", 4, MenuAgents);
+        Add("providers", "◎", "LLM", "OpenAI-compatible, Anthropic, Ollama, llama.cpp", 5, MenuProviders);
+        Add("voice", "◍", "Голос", "Запись, VAD и распознавание Whisper", 6, MenuVoice);
+        Add("monitor", "▥", "Мониторинг", "RAM, VRAM, CPU/GPU, TTFT и tokens/sec", 7, MenuMonitor);
+        Add("log", "≣", "Журнал", "События runtime и аудит действий", 8, MenuLog);
+        Add("settings", "⚙", "Настройки", "Workspace, язык и подключение", 9, MenuSettings);
+        RefreshSectionMenus();
+    }
+
+    /// <summary>Section panels live in one centred host; settings is a ScrollViewer.</summary>
+    private Control? SectionPanelFor(string key) => key switch
+    {
+        "tasks" => SectionTasks, "memory" => SectionMemory, "mcp" => SectionMcp,
+        "tools" => SectionTools, "agents" => SectionAgents, "providers" => SectionProviders,
+        "voice" => SectionVoice, "monitor" => SectionMonitor, "log" => SectionLog,
+        "settings" => SectionSettings, _ => null
+    };
+
     private void ShowChat()
     {
         _sectionCts?.Cancel();
         ChatPanel.IsVisible = true;
         SectionPanel.IsVisible = false;
-        SetNavActive(NavChat);
+        SetSectionActive("chat");
+        InputBox.Focus();
     }
 
     private void ShowSection(string key)
     {
+        var panel = SectionPanelFor(key);
+        if (panel == null || !_sections.TryGetValue(key, out var section))
+        {
+            ShowChat();
+            return;
+        }
         DebugLog.Write("INFO", "Show section: " + key);
         ChatPanel.IsVisible = false;
         SectionPanel.IsVisible = true;
-        var index = key switch
+        foreach (var s in _sections.Keys)
         {
-            "tasks" => 0, "memory" => 1, "mcp" => 2, "tools" => 3, "agents" => 4,
-            "providers" => 5, "voice" => 6, "monitor" => 7, "log" => 8, "settings" => 9, _ => 0
-        };
-        var changed = SectionTabs.SelectedIndex != index;
-        SectionTabs.SelectedIndex = index;
-        SetNavActive(key switch
-        {
-            "tasks" => NavTasks, "memory" => NavMemory, "mcp" => NavMcp, "tools" => NavTools,
-            "agents" => NavAgents, "providers" => NavProviders, "voice" => NavVoice,
-            "monitor" => NavMonitor, "log" => NavLog, "settings" => NavSettings, _ => NavChat
-        });
-        // SelectionChanged loads the section. Load explicitly only when the
-        // index did not change (clicking the already selected tab).
-        if (!changed) _ = OnSectionShownAsync(index);
+            var p = SectionPanelFor(s);
+            if (p != null) p.IsVisible = false;
+        }
+        panel.IsVisible = true;
+        SectionTitle.Text = section.Title;
+        SectionSubtitle.Text = section.Subtitle;
+        SetSectionActive(key);
+        _ = OnSectionShownAsync(section.Index);
     }
 
-    private void SetNavActive(Button active)
+    private void SetSectionActive(string key)
     {
-        foreach (var b in new[] { NavChat, NavTasks, NavMemory, NavMcp, NavTools, NavAgents, NavProviders, NavVoice, NavMonitor, NavLog, NavSettings })
-            b.Classes.Remove("active");
-        active.Classes.Add("active");
+        _activeSection = key;
+        RefreshSectionMenus();
     }
 
-    private void OnNavClick(object? sender, RoutedEventArgs e)
+    /// <summary>Rebuild menu headers so the open section is visibly marked.</summary>
+    private void RefreshSectionMenus()
     {
-        if (sender is not Button b || b.Tag is not string key) return;
+        var en = _language == "en";
+        foreach (var (key, item) in _sectionMenus)
+        {
+            if (!_sections.TryGetValue(key, out var section)) continue;
+            var title = en && SectionTitlesEn.TryGetValue(key, out var t) ? t : section.Title;
+            var glyph = _sectionGlyphs.TryGetValue(key, out var g) ? g : "•";
+            var active = key == _activeSection;
+            item.Header = (active ? "●  " : "      ") + glyph + "  " + title;
+            item.FontWeight = active ? FontWeight.SemiBold : FontWeight.Normal;
+            item.Foreground = active ? Brush.Parse("#E9ECF2") : Brush.Parse("#B9C2D0");
+        }
+    }
+
+    private static readonly Dictionary<string, string> SectionTitlesEn = new()
+    {
+        ["chat"] = "Chat", ["tasks"] = "Tasks", ["memory"] = "Memory", ["mcp"] = "MCP",
+        ["tools"] = "Tools", ["agents"] = "Agents", ["providers"] = "LLM", ["voice"] = "Voice",
+        ["monitor"] = "Monitor", ["log"] = "Log", ["settings"] = "Settings",
+    };
+
+    private void OnSectionsMenuOpening(object? sender, EventArgs e) => RefreshSectionMenus();
+
+    private void OnSectionsMenuItemClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuItem item || item.Tag is not string key) return;
         if (key == "chat") { ShowChat(); return; }
         ShowSection(key);
-    }
-
-    private async void OnSectionTabChanged(object? sender, SelectionChangedEventArgs e)
-    {
-        if (SectionPanel is null || SectionTabs is null || SectionTitle is null) return;
-        // SelectionChanged is a routed event. Without this guard, selecting an
-        // item inside TaskList/MemoryList/etc. bubbles up to SectionTabs and
-        // re-enters this handler recursively (observed as a 4 GB hang).
-        if (!ReferenceEquals(e.Source, SectionTabs)) return;
-        if (!SectionPanel.IsVisible) return;
-        await OnSectionShownAsync(SectionTabs.SelectedIndex);
     }
 
     private async Task OnSectionShownAsync(int index)
@@ -2174,6 +2480,148 @@ public partial class MainWindow : Window
             DebugLog.Write("ERROR", "Open task failed", ex);
             SetStatus("Открыть задачу: " + ex.Message);
         }
+    }
+
+    // ---------------- task queue (left column) ----------------
+
+    /// <summary>
+    /// The queue is the task list of the selected session, in orchestrator
+    /// order. It is the same source the full Tasks screen uses.
+    /// </summary>
+    private async Task LoadTaskQueueAsync()
+    {
+        if (_api == null) return;
+        try
+        {
+            var arr = await _api.GetAsync("/api/tasks");
+            _allTasks.Clear();
+            if (arr.ValueKind == JsonValueKind.Array)
+                foreach (var t in arr.EnumerateArray()) _allTasks.Add(t.Clone());
+            RenderTaskQueue();
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("ERROR", "Load task queue failed", ex);
+        }
+    }
+
+    private void DebounceQueueRefresh()
+    {
+        if (_queueTimer == null) { _ = LoadTaskQueueAsync(); return; }
+        _queueTimer.Stop();
+        _queueTimer.Start();
+    }
+
+    private void RenderTaskQueue()
+    {
+        if (TaskQueuePanel == null) return;
+        TaskQueuePanel.Children.Clear();
+        var sid = _sessionId;
+        var tasks = _allTasks
+            .Where(t => !string.IsNullOrEmpty(sid) && S(t, "session_id") == sid)
+            .OrderBy(t => S(t, "created_at"), StringComparer.Ordinal)
+            .ToList();
+
+        TaskQueueEmpty.IsVisible = string.IsNullOrEmpty(sid) || tasks.Count == 0;
+        TaskQueueCount.Text = tasks.Count == 0 ? "" : tasks.Count.ToString();
+
+        for (var i = 0; i < tasks.Count; i++)
+        {
+            var task = tasks[i];
+            var id = S(task, "id");
+            var status = S(task, "status");
+            var goal = SplitAttachments(S(task, "goal")).Body;
+            var active = id == _taskId;
+            var color = status switch
+            {
+                "COMPLETED" => "#34D399",
+                "RUNNING" or "PLANNING" or "VERIFYING" => "#60A5FA",
+                "WAITING_APPROVAL" or "PAUSED" => "#F5C48B",
+                "FAILED" or "BLOCKED" or "CANCELLED" => "#F87171",
+                _ => "#8D97AA"
+            };
+            var glyph = status switch
+            {
+                "COMPLETED" => "✓",
+                "RUNNING" => "▶",
+                "PLANNING" or "VERIFYING" => "◐",
+                "WAITING_APPROVAL" => "⏸",
+                "PAUSED" => "‖",
+                "FAILED" => "✕",
+                "BLOCKED" => "⛔",
+                "CANCELLED" => "■",
+                _ => "○"
+            };
+            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("22,*") };
+            row.Children.Add(new TextBlock
+            {
+                Text = (i + 1) + ".",
+                FontSize = 10,
+                Foreground = Brush.Parse("#667085"),
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 1, 0, 0)
+            });
+            var body = new StackPanel
+            {
+                Spacing = 1,
+                Children =
+                {
+                    new TextBlock
+                    {
+                        Text = Shorten(string.IsNullOrWhiteSpace(goal) ? "Задача" : goal, 120),
+                        FontSize = 11,
+                        TextWrapping = TextWrapping.Wrap,
+                        MaxHeight = 32,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        Foreground = Brush.Parse(active ? "#E9ECF2" : "#C8D0DC")
+                    },
+                    new TextBlock
+                    {
+                        Text = glyph + "  " + StatusLabel(status).ToLowerInvariant(),
+                        FontSize = 9,
+                        Foreground = Brush.Parse(color)
+                    }
+                }
+            };
+            Grid.SetColumn(body, 1);
+            row.Children.Add(body);
+            var item = new Border { Classes = { "qitem" }, Child = row, Tag = id };
+            if (active) item.Classes.Add("active");
+            ToolTip.SetTip(item, "Открыть эту задачу в чате");
+            item.PointerPressed += (_, _) => OnTaskQueueItemPressed(id);
+            TaskQueuePanel.Children.Add(item);
+        }
+    }
+
+    private void OnTaskQueueItemPressed(string taskId)
+    {
+        ShowChat();
+        if (_taskMarkers.TryGetValue(taskId, out var marker) && marker.Parent != null)
+        {
+            marker.BringIntoView();
+            SetStatus("Задача " + Shorten(taskId, 8));
+            return;
+        }
+        // No events were stored for this task: fall back to its record.
+        ShowSection("tasks");
+        var match = TaskList.Items.OfType<ListBoxItem>().FirstOrDefault(i => i.Tag as string == taskId);
+        if (match != null) TaskList.SelectedItem = match;
+        _ = ShowTaskRecordAsync(taskId);
+    }
+
+    private async Task ShowTaskRecordAsync(string taskId)
+    {
+        if (_api == null) return;
+        try
+        {
+            var detail = await _api.GetAsync($"/api/tasks/{taskId}");
+            if (detail.TryGetProperty("task", out var task))
+            {
+                TaskDetailText.Text = JsonSerializer.Serialize(task, DisplayJson);
+                TaskListHint.Text = "Задача " + Shorten(taskId, 8) + " · " + StatusLabel(S(task, "status"));
+            }
+        }
+        catch (Exception ex) { DebugLog.Write("ERROR", "Show task record failed", ex); }
     }
 
     // ---------------- tasks ----------------
@@ -3046,13 +3494,33 @@ public partial class MainWindow : Window
 
     private async Task ResolveApprovalAsync(bool approved)
     {
-        if (_api == null || _approvalId == null) return;
+        if (_approvalId == null) return;
+        await ResolveApprovalByIdAsync(_approvalId, approved);
+    }
+
+    /// <summary>
+    /// One approval path for both the side panel and the card buttons: the
+    /// same runtime call, the same state update on every card that waits.
+    /// </summary>
+    private async Task ResolveApprovalByIdAsync(string approvalId, bool approved)
+    {
+        if (_api == null || string.IsNullOrEmpty(approvalId)) return;
         try
         {
-            DebugLog.Write("INFO", $"Approval resolve id={_approvalId} approved={approved}");
-            await _api.PostAsync($"/api/approvals/{_approvalId}", new { approved, remember = false });
-            ApprovalPanel.IsVisible = false;
-            _approvalId = null;
+            DebugLog.Write("INFO", $"Approval resolve id={approvalId} approved={approved}");
+            await _api.PostAsync($"/api/approvals/{approvalId}", new { approved, remember = false });
+            foreach (var card in _actions.Where(c => c.ApprovalId == approvalId || c.Waiting))
+            {
+                card.Waiting = false;
+                card.ApprovalRow.IsVisible = false;
+                card.ApprovalText.Text = approved ? "Разрешено пользователем." : "Отклонено пользователем.";
+                RefreshActionVisuals(card);
+            }
+            if (_approvalId == approvalId)
+            {
+                ApprovalPanel.IsVisible = false;
+                _approvalId = null;
+            }
             SetStatus(approved ? "Действие разрешено." : "Действие отклонено.");
         }
         catch (Exception ex) { SetStatus(ex.Message); }
@@ -3104,17 +3572,7 @@ public partial class MainWindow : Window
     {
         var en = _language == "en";
         LangButton.Content = en ? "RU" : "EN";
-        NavChat.Content = en ? "◈  Chat" : "◈  Чат";
-        NavTasks.Content = en ? "▤  Tasks" : "▤  Задачи";
-        NavMemory.Content = en ? "◉  Memory" : "◉  Память";
-        NavMcp.Content = en ? "⬡  MCP" : "⬡  MCP";
-        NavTools.Content = en ? "⌘  Tools" : "⌘  Инструменты";
-        NavAgents.Content = en ? "◫  Agents" : "◫  Агенты";
-        NavProviders.Content = en ? "◎  LLM" : "◎  LLM";
-        NavVoice.Content = en ? "◍  Voice" : "◍  Голос";
-        NavMonitor.Content = en ? "▥  Monitor" : "▥  Монитор";
-        NavLog.Content = en ? "≣  Log" : "≣  Журнал";
-        NavSettings.Content = en ? "⚙  Settings" : "⚙  Настройки";
+        RefreshSectionMenus();
         NewChatTopButton.Content = en ? "+ New chat" : "+ Новый чат";
         SendButton.Content = en ? "Send ↵" : "Отправить ↵";
         StopButton.Content = en ? "■ Stop" : "■ Стоп";
@@ -3124,7 +3582,30 @@ public partial class MainWindow : Window
     }
 
     private void SetStatus(string text) => StatusText.Text = text;
-    private void ScrollToEnd() => Dispatcher.UIThread.Post(() => MessagesScroll.ScrollToEnd(), DispatcherPriority.Background);
+
+    /// <summary>Follow live output only while the reader is at the bottom.</summary>
+    private void ScrollToEnd(bool force = false)
+    {
+        if (!force && !_stickToBottom) return;
+        Dispatcher.UIThread.Post(() => MessagesScroll.ScrollToEnd(), DispatcherPriority.Background);
+    }
+
+    private void OnMessagesScrollChanged(object? sender, ScrollChangedEventArgs e)
+    {
+        var sv = MessagesScroll;
+        if (sv == null) return;
+        var distance = sv.Extent.Height - sv.Viewport.Height - sv.Offset.Y;
+        var atBottom = distance <= 64;
+        _stickToBottom = atBottom;
+        JumpToLatestButton.IsVisible = !atBottom && sv.Extent.Height > sv.Viewport.Height + 8;
+    }
+
+    private void OnJumpToLatestClick(object? sender, RoutedEventArgs e)
+    {
+        _stickToBottom = true;
+        JumpToLatestButton.IsVisible = false;
+        Dispatcher.UIThread.Post(() => MessagesScroll.ScrollToEnd(), DispatcherPriority.Background);
+    }
 
     private static string StatusLabel(string status) => status switch
     {

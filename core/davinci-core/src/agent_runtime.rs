@@ -906,7 +906,7 @@ impl Runtime {
                 // Events and audit rows are persisted and rendered in the GUI:
                 // never let provider keys or MCP headers reach them verbatim.
                 self.emit("approval.requested", Some(task.id.clone()), Some(task.session_id.clone()), json!({
-                    "approval_id": approval.id, "tool": call.name,
+                    "approval_id": approval.id, "tool": call.name, "call_id": call.id,
                     "arguments": crate::logging::redact_json(&call.arguments), "reason": approval.reason
                 }));
                 Ok(ToolExec::Waiting)
