@@ -242,6 +242,10 @@ pub struct Session {
     pub summary: Option<String>,
     #[serde(default)]
     pub archived: bool,
+    /// Tip of the active branch. New messages continue from here, so moving it
+    /// back to an earlier message creates another branch in the same session.
+    #[serde(default)]
+    pub head_message_id: Option<String>,
 }
 
 impl Session {
@@ -256,6 +260,7 @@ impl Session {
             updated_at: now,
             summary: None,
             archived: false,
+            head_message_id: None,
         }
     }
 }

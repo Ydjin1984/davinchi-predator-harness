@@ -194,6 +194,7 @@ impl Store {
         let _ = conn.execute("ALTER TABLE mcp_servers ADD COLUMN env TEXT NOT NULL DEFAULT '{}'", []);
         // Messages form a tree so a session can be forked at any point.
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN parent_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN head_message_id TEXT", []);
         // Compaction records replace older messages in the model context while
         // the original rows stay untouched.
         conn.execute_batch(
@@ -247,7 +248,11 @@ impl Store {
     pub fn get_session(&self, id: &str) -> Result<Option<Session>> {
         let c = self.conn.lock();
         let row = c
-            .query_row("SELECT id,title,project,agent_id,created_at,updated_at,summary,archived FROM sessions WHERE id=?1", params![id], map_session)
+            .query_row(
+                "SELECT id,title,project,agent_id,created_at,updated_at,summary,archived,head_message_id FROM sessions WHERE id=?1",
+                params![id],
+                map_session,
+            )
             .optional()?;
         Ok(row)
     }
@@ -255,9 +260,9 @@ impl Store {
     pub fn list_sessions(&self, include_archived: bool) -> Result<Vec<Session>> {
         let c = self.conn.lock();
         let sql = if include_archived {
-            "SELECT id,title,project,agent_id,created_at,updated_at,summary,archived FROM sessions ORDER BY updated_at DESC"
+            "SELECT id,title,project,agent_id,created_at,updated_at,summary,archived,head_message_id FROM sessions ORDER BY updated_at DESC"
         } else {
-            "SELECT id,title,project,agent_id,created_at,updated_at,summary,archived FROM sessions WHERE archived=0 ORDER BY updated_at DESC"
+            "SELECT id,title,project,agent_id,created_at,updated_at,summary,archived,head_message_id FROM sessions WHERE archived=0 ORDER BY updated_at DESC"
         };
         let mut stmt = c.prepare(sql)?;
         let rows = stmt.query_map([], map_session)?;
@@ -292,16 +297,27 @@ impl Store {
     pub fn add_message(&self, m: &Message) -> Result<()> {
         let c = self.conn.lock();
         // An explicit parent wins (a fork copies a path); otherwise the message
-        // continues the current branch of its session.
+        // continues the active branch of its session: its current head.
         let parent = match &m.parent_id {
             Some(id) => Some(id.clone()),
-            None => c
-                .query_row(
-                    "SELECT id FROM messages WHERE session_id=?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                    params![m.session_id],
-                    |r| r.get::<_, String>(0),
-                )
-                .ok(),
+            None => {
+                let head: Option<String> = c
+                    .query_row(
+                        "SELECT head_message_id FROM sessions WHERE id=?1",
+                        params![m.session_id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .ok()
+                    .flatten();
+                head.or_else(|| {
+                    c.query_row(
+                        "SELECT id FROM messages WHERE session_id=?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                        params![m.session_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                })
+            }
         };
         c.execute(
             "INSERT OR REPLACE INTO messages(id,session_id,parent_id,task_id,role,content,name,tool_calls,tool_call_id,created_at,tokens)
@@ -311,11 +327,80 @@ impl Store {
                 serde_json::to_string(&m.tool_calls)?, m.tool_call_id, m.created_at.to_rfc3339(), m.tokens as i64
             ],
         )?;
+        // The new message becomes the tip of the active branch.
+        c.execute(
+            "UPDATE sessions SET head_message_id=?1 WHERE id=?2",
+            params![m.id, m.session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Moves the active branch tip; new messages continue from there.
+    pub fn set_head(&self, session_id: &str, message_id: Option<&str>) -> Result<()> {
+        let c = self.conn.lock();
+        if let Some(id) = message_id {
+            let exists: Option<String> = c
+                .query_row(
+                    "SELECT id FROM messages WHERE id=?1 AND session_id=?2",
+                    params![id, session_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(HarnessError::NotFound(format!("message {id}")));
+            }
+        }
+        c.execute(
+            "UPDATE sessions SET head_message_id=?1 WHERE id=?2",
+            params![message_id, session_id],
+        )?;
         Ok(())
     }
 
     pub fn list_messages(&self, session_id: &str, limit: usize) -> Result<Vec<Message>> {
         let c = self.conn.lock();
+        // A session with an explicit branch tip returns that path only: moving
+        // the tip back is how a user switches to another branch in place.
+        let head: Option<String> = c
+            .query_row(
+                "SELECT head_message_id FROM sessions WHERE id=?1",
+                params![session_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(head_id) = head {
+            let mut stmt = c.prepare(
+                "SELECT id,session_id,parent_id,task_id,role,content,name,tool_calls,tool_call_id,created_at,tokens
+                 FROM messages WHERE session_id=?1 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let all: Vec<Message> = stmt
+                .query_map(params![session_id], map_message)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let by_id: std::collections::HashMap<&str, &Message> =
+                all.iter().map(|m| (m.id.as_str(), m)).collect();
+            let mut path: Vec<Message> = Vec::new();
+            let mut cursor = by_id.get(head_id.as_str()).copied();
+            let mut guard = 0usize;
+            while let Some(msg) = cursor {
+                path.push(msg.clone());
+                guard += 1;
+                if guard > 10_000 {
+                    break;
+                }
+                cursor = msg
+                    .parent_id
+                    .as_deref()
+                    .and_then(|parent| by_id.get(parent).copied());
+            }
+            if !path.is_empty() {
+                path.reverse();
+                let start = path.len().saturating_sub(limit);
+                return Ok(path[start..].to_vec());
+            }
+            let start = all.len().saturating_sub(limit);
+            return Ok(all[start..].to_vec());
+        }
         // LIMIT must keep the END of the conversation: a long session is
         // useless to both the model and the GUI if we return its first N
         // messages. Select the newest N, then restore chronological order.
@@ -1014,6 +1099,7 @@ fn map_session(r: &Row<'_>) -> rusqlite::Result<Session> {
         updated_at: dt(&r.get::<_, String>(5)?),
         summary: r.get(6)?,
         archived: r.get::<_, i64>(7)? != 0,
+        head_message_id: r.get("head_message_id").ok().flatten(),
     })
 }
 
@@ -1226,6 +1312,46 @@ mod tests {
         s.resolve_approval(&a.id, true, true).unwrap();
         assert!(s.pending_approvals().unwrap().is_empty());
         assert_eq!(s.get_approval(&a.id).unwrap().unwrap().status, ApprovalStatus::Approved);
+    }
+
+    #[test]
+    fn moving_the_head_switches_the_branch_in_place() {
+        let s = Store::open_in_memory().unwrap();
+        let sess = Session::new("branch", "orchestrator");
+        s.create_session(&sess).unwrap();
+        let m1 = Message::new(&sess.id, Role::User, "one");
+        s.add_message(&m1).unwrap();
+        let m2 = Message::new(&sess.id, Role::Assistant, "two");
+        s.add_message(&m2).unwrap();
+        let m3 = Message::new(&sess.id, Role::User, "three");
+        s.add_message(&m3).unwrap();
+        assert_eq!(s.list_messages(&sess.id, 100).unwrap().len(), 3);
+
+        // Move the tip back to the first message: the path shrinks to it.
+        s.set_head(&sess.id, Some(&m1.id)).unwrap();
+        assert_eq!(s.list_messages(&sess.id, 100).unwrap().len(), 1);
+
+        // A new message continues from the moved tip, not from the old end.
+        let m4 = Message::new(&sess.id, Role::User, "four");
+        s.add_message(&m4).unwrap();
+        let path = s.list_messages(&sess.id, 100).unwrap();
+        assert_eq!(path.len(), 2);
+        assert_eq!(path[1].content, "four");
+        assert_eq!(path[1].parent_id.as_deref(), Some(m1.id.as_str()));
+
+        // The first branch is still in the database and can be restored.
+        s.set_head(&sess.id, Some(&m3.id)).unwrap();
+        let restored = s.list_messages(&sess.id, 100).unwrap();
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored[2].content, "three");
+    }
+
+    #[test]
+    fn unknown_head_message_is_rejected() {
+        let s = Store::open_in_memory().unwrap();
+        let sess = Session::new("branch", "orchestrator");
+        s.create_session(&sess).unwrap();
+        assert!(s.set_head(&sess.id, Some("nope")).is_err());
     }
 
     #[test]

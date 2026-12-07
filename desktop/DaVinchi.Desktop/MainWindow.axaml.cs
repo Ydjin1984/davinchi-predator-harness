@@ -1364,8 +1364,32 @@ public partial class MainWindow : Window
             var fork = new MenuItem { Header = "Ответвить отсюда" };
             fork.Click += async (_, _) => await ForkFromMessageAsync(messageId!);
             items.Add(fork);
+            var continueHere = new MenuItem { Header = "Продолжить с этого сообщения" };
+            continueHere.Click += async (_, _) => await ContinueFromMessageAsync(messageId!);
+            items.Add(continueHere);
         }
         target.ContextMenu = new ContextMenu { ItemsSource = items };
+    }
+
+    /// <summary>
+    /// Moves the branch tip: new messages continue from the chosen message,
+    /// while the old branch stays stored and can be reached again.
+    /// </summary>
+    private async Task ContinueFromMessageAsync(string messageId)
+    {
+        if (_api == null || string.IsNullOrEmpty(_sessionId)) return;
+        try
+        {
+            await _api.PostAsync($"/api/sessions/{_sessionId}/head", new { message_id = messageId });
+            await OpenSessionAsync(_sessionId);
+            ShowChat();
+            SetStatus("Ветка переключена: новые сообщения продолжатся с этого места. Старая ветка сохранена.");
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("ERROR", "switch branch failed", ex);
+            SetStatus("Ветка: " + ex.Message);
+        }
     }
 
     /// <summary>Creates a separate session with the branch that ends at this message.</summary>

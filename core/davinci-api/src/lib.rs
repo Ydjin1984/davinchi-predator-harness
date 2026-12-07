@@ -105,6 +105,7 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
         .route("/api/sessions/{id}/events", get(session_events))
         .route("/api/sessions/{id}/compact", post(compact_session))
         .route("/api/sessions/{id}/fork", post(fork_session))
+        .route("/api/sessions/{id}/head", post(set_session_head))
         .route(
             "/api/sessions/{id}/attachments",
             // axum's default body limit is 2 MiB; attachments are advertised as
@@ -112,14 +113,25 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
             post(upload_attachments).layer(DefaultBodyLimit::max(80 * 1024 * 1024)),
         )
         .route("/api/skills", get(list_skills))
-        .route("/api/chat", post(chat))
-        .route("/api/structured", post(structured))
+        .route(
+            "/api/chat",
+            // A pasted document easily passes axum's 2 MiB default; the body
+            // is a local loopback request under token auth.
+            post(chat).layer(DefaultBodyLimit::max(80 * 1024 * 1024)),
+        )
+        .route(
+            "/api/structured",
+            post(structured).layer(DefaultBodyLimit::max(80 * 1024 * 1024)),
+        )
         .route("/api/tasks", get(list_tasks))
         .route("/api/tasks/{id}", get(get_task))
         .route("/api/tasks/{id}/cancel", post(cancel_task))
         .route("/api/tasks/{id}/pause", post(pause_task))
         .route("/api/tasks/{id}/resume", post(resume_task))
-        .route("/api/tasks/{id}/steer", post(steer_task))
+        .route(
+            "/api/tasks/{id}/steer",
+            post(steer_task).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
         .route("/api/tasks/{id}/events", get(task_events))
         .route("/api/approvals", get(list_approvals))
         .route("/api/approvals/{id}", post(resolve_approval))
@@ -570,6 +582,26 @@ async fn fork_session(
         .fork_session(&id, &body.message_id, &title, body.summarize_tail)
         .await?;
     Ok(Json(json!({"session": session})))
+}
+
+#[derive(Deserialize)]
+struct HeadBody {
+    /// Message that becomes the tip; null returns to the latest state.
+    message_id: Option<String>,
+}
+
+async fn set_session_head(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<HeadBody>,
+) -> Result<Json<Value>, ApiError> {
+    state.runtime.store.set_head(&id, body.message_id.as_deref())?;
+    let session = state
+        .runtime
+        .store
+        .get_session(&id)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("session not found: {id}")))?;
+    Ok(Json(json!({"ok": true, "session": session})))
 }
 
 async fn compact_session(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
