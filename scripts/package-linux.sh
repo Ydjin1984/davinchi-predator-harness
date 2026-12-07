@@ -84,14 +84,23 @@ Categories=Development;Utility;
 DESKTOP
 
 # The icon is cosmetic: keep packaging even when ImageMagick is absent.
+# `command -v convert` alone is not enough: on Windows, convert.exe is the
+# filesystem conversion tool, not ImageMagick.
 LOGO="$ROOT/desktop/DaVinchi.Desktop/Assets/predator-logo.png"
 ICON="$STAGE/usr/share/icons/hicolor/256x256/apps/davinchi-predator.png"
-if [ -f "$LOGO" ] && command -v convert >/dev/null; then
-    convert "$LOGO" -resize 256x256 "$ICON"
-elif [ -f "$LOGO" ] && command -v magick >/dev/null; then
-    magick "$LOGO" -resize 256x256 "$ICON"
-else
-    echo "warning: ImageMagick not found, packaging without an icon" >&2
+icon_tool=""
+if [ -f "$LOGO" ]; then
+    if command -v convert >/dev/null && convert -version 2>/dev/null | grep -qi imagemagick; then
+        icon_tool="convert"
+    elif command -v magick >/dev/null && magick -version 2>/dev/null | grep -qi imagemagick; then
+        icon_tool="magick"
+    fi
+fi
+if [ -n "$icon_tool" ]; then
+    "$icon_tool" "$LOGO" -resize 256x256 "$ICON" || { echo "warning: icon conversion failed" >&2; rm -f "$ICON"; }
+fi
+if [ ! -f "$ICON" ]; then
+    echo "warning: packaging without an icon (ImageMagick not available)" >&2
 fi
 
 cat > "$STAGE/DEBIAN/control" <<CONTROL
