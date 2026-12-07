@@ -249,7 +249,7 @@ impl SkillRegistry {
     }
 }
 
-const MAX_SKILLS: usize = 400;
+const MAX_SKILLS: usize = 800;
 const MAX_DEPTH: usize = 3;
 
 fn root_dirs(workspace: &Path, extra: &[PathBuf]) -> Vec<(PathBuf, SkillSource)> {

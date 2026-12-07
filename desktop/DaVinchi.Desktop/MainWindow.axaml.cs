@@ -1364,7 +1364,7 @@ public partial class MainWindow : Window
         try
         {
             var title = (ChatTitle.Text ?? "Диалог") + " · ветка";
-            var result = await _api.PostAsync($"/api/sessions/{_sessionId}/fork", new { message_id = messageId, title });
+            var result = await _api.PostAsync($"/api/sessions/{_sessionId}/fork", new { message_id = messageId, title, summarize_tail = true });
             var session = result.TryGetProperty("session", out var s) ? s : default;
             var id = S(session, "id");
             if (string.IsNullOrWhiteSpace(id))

@@ -5,7 +5,7 @@ use axum::routing::post;
 use axum::Router;
 use davinci_core::agent_runtime::Runtime;
 use davinci_core::config::AppConfig;
-use davinci_core::model::TaskStatus;
+use davinci_core::model::{Message, Role, Session, TaskStatus};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +23,11 @@ async fn mock_completions(Json(body): Json<Value>) -> Response {
     let has_tool_result = messages.iter().any(|m| m.get("role").and_then(|r| r.as_str()) == Some("tool"));
 
     let mut sse = String::new();
-    if system.contains("строгий Reviewer") {
+    if system.contains("архивариус") {
+        let text = "ЦЕЛИ И ОГРАНИЧЕНИЯ: тестовая сессия\nПРИНЯТЫЕ РЕШЕНИЯ: сжать историю\nОТКРЫТЫЕ ВОПРОСЫ: нет";
+        sse.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{"content":text}}]})));
+        sse.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{},"finish_reason":"stop"}]})));
+    } else if system.contains("строгий Reviewer") {
         let text = "{\"complete\":true,\"reason\":\"цель достигнута\",\"missing\":[]}";
         sse.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{"content":text}}]})));
         sse.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":{},"finish_reason":"stop"}]})));
@@ -92,6 +96,42 @@ async fn wait_terminal(rt: &Arc<Runtime>, id: &str) -> davinci_core::model::Task
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     rt.store.get_task(id).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn session_is_compacted_when_the_context_overflows() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = start_mock().await;
+    let path = test_config(dir.path(), base, "");
+    let mut cfg = AppConfig::load_or_default(&path).unwrap();
+    cfg.providers[0].context_window = 40_000;
+    cfg.providers[0].max_output_tokens = 2_000;
+    cfg.save(&path).unwrap();
+
+    let rt = Runtime::new(path).await.unwrap();
+    let session = Session::new("long session", "orchestrator");
+    rt.store.create_session(&session).unwrap();
+    for i in 0..400 {
+        let role = if i % 2 == 0 { Role::User } else { Role::Assistant };
+        let text = format!("сообщение {i}: {}", "деталь ".repeat(40));
+        rt.store.add_message(&Message::new(&session.id, role, text)).unwrap();
+    }
+
+    let task = rt
+        .start_task(Some(session.id.clone()), "orchestrator", "Продолжи работу")
+        .await
+        .unwrap();
+    let done = wait_terminal(&rt, &task.id).await;
+    assert_eq!(done.status, TaskStatus::Completed, "task: {:?}", done);
+
+    let compaction = rt
+        .store
+        .latest_compaction(&session.id)
+        .unwrap()
+        .expect("compaction was not recorded");
+    assert!(compaction.summary.contains("ЦЕЛИ"), "summary: {}", compaction.summary);
+    assert!(compaction.first_kept_message_id.is_some(), "boundary missing");
+    assert!(compaction.tokens_before > 0);
 }
 
 #[tokio::test]

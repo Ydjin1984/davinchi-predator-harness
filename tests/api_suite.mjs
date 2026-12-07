@@ -124,6 +124,17 @@ async function main() {
   ok('GET events пустой', Array.isArray(j(await req('GET', '/api/sessions/' + sid + '/events')).events));
   ok('GET events неизвестной -> 200/404', [200, 404].includes((await req('GET', '/api/sessions/nope/events')).status));
 
+  // компакция, ветвление и режимы
+  const cmpEmpty = await req('POST', '/api/sessions/' + sid + '/compact', { body: {} });
+  ok('POST compact короткой сессии 200 и ok:false', cmpEmpty.status === 200 && j(cmpEmpty).ok === false,
+    'status=' + cmpEmpty.status);
+  const badFork = await req('POST', '/api/sessions/' + sid + '/fork', { body: { message_id: 'nope' } });
+  ok('POST fork неизвестного сообщения -> 404', badFork.status === 404, 'status=' + badFork.status);
+  const badMode = await req('POST', '/api/chat', { body: { session_id: sid, message: 'x', mode: 'turbo' } });
+  ok('POST chat неизвестный mode -> 400', badMode.status === 400, 'status=' + badMode.status);
+  const badSteer = await req('POST', '/api/tasks/nope/steer', { body: { message: 'x' } });
+  ok('POST steer неизвестной задачи -> 404', badSteer.status === 404, 'status=' + badSteer.status);
+
   // upload: маленький текстовый файл
   const form = new FormData();
   form.append('file', new Blob([new TextEncoder().encode('привет из api suite')], { type: 'text/plain' }), 'suite-note.txt');

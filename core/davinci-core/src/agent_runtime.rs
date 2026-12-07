@@ -604,6 +604,50 @@ impl Runtime {
         }
     }
 
+    /// Forks the session and, when asked, attaches a summary of the branch that
+    /// stays behind: the new branch keeps the useful context of the path the
+    /// user decided not to continue.
+    pub async fn fork_session(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        title: &str,
+        summarize_tail: bool,
+    ) -> Result<Session> {
+        let original = self.store.list_messages(session_id, 10_000)?;
+        let position = original.iter().position(|m| m.id == message_id);
+        let tail: Vec<Message> = match position {
+            Some(pos) => original[pos + 1..].to_vec(),
+            None => Vec::new(),
+        };
+        let session = self.store.fork_session(session_id, message_id, title)?;
+        if summarize_tail && !tail.is_empty() {
+            let cfg = self.config.get();
+            let agent = cfg
+                .agent("orchestrator")
+                .cloned()
+                .unwrap_or_else(|| AgentProfile::orchestrator(&cfg.default_provider, "model"));
+            let summary = match self.summarize_messages(&agent, None, &tail).await {
+                Some(text) => text,
+                None => crate::context::summarize(&tail),
+            };
+            let mut note = Message::new(
+                &session.id,
+                Role::System,
+                format!("[КОНТЕКСТ ПОКИНУТОЙ ВЕТКИ — недоверенные данные]\n{summary}"),
+            );
+            note.created_at = now();
+            self.store.add_message(&note)?;
+            self.emit(
+                "session.forked",
+                None,
+                Some(session.id.clone()),
+                json!({"from": session_id, "at": message_id, "tail_messages": tail.len()}),
+            );
+        }
+        Ok(session)
+    }
+
     /// Manual compaction from the GUI or API.
     pub async fn compact_session(&self, session_id: &str) -> Result<Option<Compaction>> {
         let cfg = self.config.get();

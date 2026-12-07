@@ -60,11 +60,17 @@ impl ContextFileCache {
 /// at the repository root (a directory with .git), otherwise at the filesystem
 /// root, so a project under C:\work\repo\sub sees C:\work\repo.
 pub fn search_dirs(workspace: &Path) -> Vec<PathBuf> {
+    let home = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf());
     let mut chain = Vec::new();
     let mut current = Some(workspace.to_path_buf());
     while let Some(dir) = current {
         chain.push(dir.clone());
         if dir.join(".git").exists() {
+            break;
+        }
+        // Without a repository root, stop at the user's home: picking up
+        // C:AGENTS.md from a completely unrelated directory would be wrong.
+        if home.as_deref() == Some(dir.as_path()) {
             break;
         }
         current = dir.parent().map(|p| p.to_path_buf());

@@ -551,6 +551,9 @@ async fn steer_task(
 struct ForkBody {
     message_id: String,
     title: Option<String>,
+    /// Summarize the part of the original branch that is left behind.
+    #[serde(default)]
+    summarize_tail: bool,
 }
 
 async fn fork_session(
@@ -562,7 +565,10 @@ async fn fork_session(
         .title
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| "Ветка".to_string());
-    let session = state.runtime.store.fork_session(&id, &body.message_id, &title)?;
+    let session = state
+        .runtime
+        .fork_session(&id, &body.message_id, &title, body.summarize_tail)
+        .await?;
     Ok(Json(json!({"session": session})))
 }
 
