@@ -283,7 +283,12 @@ pub struct AgentProfile {
     pub model: String,
     #[serde(default)]
     pub allowed_tools: Vec<String>,
+    /// Kept for configuration compatibility; a task is never stopped because
+    /// of it. The only hard limit is the model context window (compaction).
+    #[serde(default)]
     pub max_iterations: u32,
+    /// Same: a lifetime token budget is not enforced, only the context window.
+    #[serde(default)]
     pub max_tokens: u64,
     pub max_output_tokens: u64,
     pub temperature: f32,

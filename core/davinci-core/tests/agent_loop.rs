@@ -99,6 +99,27 @@ async fn wait_terminal(rt: &Arc<Runtime>, id: &str) -> davinci_core::model::Task
 }
 
 #[tokio::test]
+async fn token_and_iteration_limits_do_not_stop_a_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = start_mock().await;
+    let path = test_config(dir.path(), base, "");
+    let mut cfg = AppConfig::load_or_default(&path).unwrap();
+    // Deliberately impossible budgets: the run must finish anyway.
+    cfg.agents[0].max_iterations = 1;
+    cfg.agents[0].max_tokens = 1;
+    cfg.save(&path).unwrap();
+
+    let rt = Runtime::new(path).await.unwrap();
+    let task = rt
+        .start_task(None, "orchestrator", "Проверь состояние системы")
+        .await
+        .unwrap();
+    let done = wait_terminal(&rt, &task.id).await;
+    assert_eq!(done.status, TaskStatus::Completed, "task: {:?}", done);
+    assert!(done.iteration >= 2, "iteration: {}", done.iteration);
+}
+
+#[tokio::test]
 async fn session_is_compacted_when_the_context_overflows() {
     let dir = tempfile::tempdir().unwrap();
     let base = start_mock().await;
@@ -132,6 +153,15 @@ async fn session_is_compacted_when_the_context_overflows() {
     assert!(compaction.summary.contains("ЦЕЛИ"), "summary: {}", compaction.summary);
     assert!(compaction.first_kept_message_id.is_some(), "boundary missing");
     assert!(compaction.tokens_before > 0);
+
+    // The goal must survive the compaction: the model sees tool output first.
+    let messages = rt.store.list_messages(&session.id, 1000).unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.content.contains("ЦЕЛЬ ЗАДАЧИ") && m.content.contains("Продолжи работу")),
+        "goal missing after compaction"
+    );
 }
 
 #[tokio::test]

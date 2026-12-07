@@ -90,7 +90,10 @@ pub struct ContextManager {
 impl Default for ContextManager {
     fn default() -> Self {
         Self {
-            reserve_output: 4096,
+            // Leave room for the model's answer: 4096 was smaller than the
+            // configured max_output_tokens of local models and could overflow
+            // the window right after a "fits" decision.
+            reserve_output: 16_384,
             compact_threshold: 0.72,
             keep_recent: 12,
             keep_recent_tokens: 20_000,

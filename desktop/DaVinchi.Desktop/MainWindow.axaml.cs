@@ -444,6 +444,17 @@ public partial class MainWindow : Window
                     _lastContextTotal = (long)Num(rep, "total_tokens");
                 }
                 break;
+            case "task.warning":
+                var warning = S(data, "kind") switch
+                {
+                    "deadline_extended" => "дедлайн задачи продлён",
+                    "long_task" => $"долгая задача: итерация {Num(data, "iteration"):N0}",
+                    "verification_unconfirmed" => "проверка не подтвердила результат — принят лучший вариант",
+                    "compaction" => "контекст сжат, работа продолжается",
+                    var other => other
+                };
+                AddActionNote($"{DateTime.Now:HH:mm:ss}  ⚠ {warning}", "#F5C48B");
+                break;
             case "task.steering":
                 AddActionNote($"{DateTime.Now:HH:mm:ss}  ↗ агент получил вмешательство", "#60A5FA");
                 break;
