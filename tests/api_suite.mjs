@@ -84,6 +84,7 @@ async function main() {
   const tl = await req('GET', '/api/tools');
   ok('/api/tools непустой', Array.isArray(tl.json) && tl.json.length > 5, 'len=' + (tl.json?.length));
   ok('/api/tools: у каждого имя и permission', (tl.json || []).every(t => t.name && t.permission));
+  ok('/api/tools содержит codemode', (tl.json || []).some(t => t.name === 'codemode'));
   const tools = tl.json || [];
   for (const need of ['fs_read', 'fs_write', 'shell_run', 'app_open', 'clipboard_read', 'delegate', 'agent_update', 'config_set', 'ui_click', 'ui_tree', 'screenshot'])
     ok('инструмент ' + need + ' зарегистрирован', tools.some(t => t.name === need));

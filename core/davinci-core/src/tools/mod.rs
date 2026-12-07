@@ -1,4 +1,6 @@
 pub mod builtins;
+pub mod codemode;
+pub mod script;
 pub mod selfext;
 
 use crate::config::AppConfig;
@@ -77,6 +79,7 @@ impl ToolRegistry {
         for t in selfext::all() {
             reg.register(t);
         }
+        reg.register(std::sync::Arc::new(codemode::Codemode));
         reg
     }
 
@@ -86,6 +89,19 @@ impl ToolRegistry {
 
     pub fn remove(&self, name: &str) {
         self.tools.write().remove(name);
+    }
+
+    /// Drops every plugin-provided tool; used when script tools are reloaded.
+    pub fn remove_plugins(&self) {
+        let mut map = self.tools.write();
+        let stale: Vec<String> = map
+            .iter()
+            .filter(|(_, tool)| tool.def().source == crate::model::ToolSource::Plugin)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in stale {
+            map.remove(&name);
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {

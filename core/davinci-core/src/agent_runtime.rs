@@ -93,6 +93,7 @@ impl Runtime {
         memory.set_embedder(Arc::new(ProviderEmbedder::new(Arc::new(providers.clone()), cfg.default_provider.clone())));
         let permissions = PermissionManager::new(cfg.permissions.clone());
         let tools = ToolRegistry::with_builtins();
+        register_script_tools(&tools, &cfg.workspace_root);
         let mcp = Arc::new(McpManager::new(store.clone(), events.clone(), tools.clone()));
         let runtime = Arc::new(Self {
             config,
@@ -144,6 +145,10 @@ impl Runtime {
         let cfg = self.config.get();
         self.providers.reload().await?;
         self.permissions.update(cfg.permissions.clone()).await;
+        self.tools.remove_plugins();
+        register_script_tools(&self.tools, &cfg.workspace_root);
+        self.skills.reload(std::path::Path::new(&cfg.workspace_root), &[]);
+        self.context_files.invalidate();
         Ok(())
     }
 
@@ -1716,6 +1721,12 @@ fn render_transcript(messages: &[Message], max_chars: usize) -> String {
     s.push_str("\n…[середина истории опущена при сжатии]…\n");
     s.extend(chars[chars.len() - tail..].iter());
     s
+}
+
+fn register_script_tools(registry: &ToolRegistry, workspace: &str) {
+    for tool in crate::tools::script::load(std::path::Path::new(workspace)) {
+        registry.register(tool);
+    }
 }
 
 fn mode_label(mode: TaskMode) -> &'static str {

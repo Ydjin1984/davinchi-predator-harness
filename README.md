@@ -35,6 +35,8 @@ flowchart LR
 | Память | SQLite FTS5 + embeddings, candidate/validated/trusted |
 | MCP | STDIO, Streamable HTTP, SSE, tools/resources/prompts, аргументы и env, статус и ошибка подключения в GUI, пресет Context7 |
 | Инструменты | файлы, shell, HTTP, clipboard, screenshot, окна, UIA, уведомления, batch_tools (параллельные READ_ONLY-вызовы) |
+| Расширения | скриптовые инструменты из .davinci/tools/<name>/tool.json: argv, JSON-схема, permission, таймаут |
+| codemode | JS-скрипт в Node.js вызывает READ_ONLY-инструменты и возвращает только свой результат |
 | Безопасность | рабочая папка или режим «весь диск», approvals, DPAPI, loopback-only API, audit, опциональное авто-подтверждение |
 | Голос | WASAPI capture, VAD, whisper.cpp, RU/EN, PTT Ctrl+Alt+Space |
 | GUI | чат с единой лентой действий, меню разделов, очередь задач сессии, Markdown, метрики, tray |
