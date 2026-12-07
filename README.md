@@ -28,18 +28,24 @@ flowchart LR
 |---|---|
 | Агентный цикл | plan → tool call → observation → verify, лимиты итераций/токенов/времени |
 | LLM | OpenAI-compatible, Anthropic, DeepSeek, Ollama, llama.cpp, LM Studio, custom |
-| Контекст | оценка токенов, компактизация, сохранение целей |
+| Контекст | оценка токенов, компакция сводкой модели с границей и fallback, сохранение целей |
+| Правила проекта | AGENTS.md / DAVINCI.md / CLAUDE.md / AGENTS.override.md из рабочей папки и предков, до 12k токенов |
+| Навыки | Agent Skills с диска: ~/.davinci/skills, .agents/skills, ~/.dsh/skills; каталог в промпте, skill_read/skill_search |
+| Режимы | fast — прямой ответ без плана и проверки; deep — полный цикл с верификацией |
 | Память | SQLite FTS5 + embeddings, candidate/validated/trusted |
 | MCP | STDIO, Streamable HTTP, SSE, tools/resources/prompts, аргументы и env, статус и ошибка подключения в GUI, пресет Context7 |
-| Инструменты | файлы, shell, HTTP, clipboard, screenshot, окна, UIA, уведомления |
+| Инструменты | файлы, shell, HTTP, clipboard, screenshot, окна, UIA, уведомления, batch_tools (параллельные READ_ONLY-вызовы) |
 | Безопасность | рабочая папка или режим «весь диск», approvals, DPAPI, loopback-only API, audit, опциональное авто-подтверждение |
 | Голос | WASAPI capture, VAD, whisper.cpp, RU/EN, PTT Ctrl+Alt+Space |
-| GUI | 11 разделов, Markdown, таблицы, код, метрики, tray |
+| GUI | чат с единой лентой действий, меню разделов, очередь задач сессии, Markdown, метрики, tray |
+| Управление ходом | steering: сообщение во время выполнения доставляется перед следующей итерацией |
+| Ветвление | форк сессии от любого сообщения; оригинал сохраняется |
 | Самоулучшение | self_status, config_set, provider_upsert/test, mcp_upsert/control, agent_update, self_verify |
 | Computer use | UI Automation: windows_list, window_activate, ui_find/read/click/type/keys/wait |
 | Диагностика | кнопка Debug, live-журнал, файловые логи, переключение debug/trace |
 | Метрики | контекст used/left, prompt/generation tok/s, TTFT, отправлено/получено |
-| Лента действий | карточки инструментов: аргументы, результат, время, токены, контекст; восстановление из истории |
+| Лента действий | карточки инструментов в чате: аргументы, результат, время, токены, подтверждения; восстановление из истории |
+| Компакция | кнопка «Сжать контекст», запись сводки в базе, оригиналы не удаляются |
 | Служебная панель | контекст, скорость, токены, MCP-серверы, использованные скиллы |
 | Вложения | drag-and-drop, 📎 любой файл, Ctrl+V из буфера (файлы и изображения), зрение модели по картинкам, до 10 × 64 МБ |
 | API | Axum + SSE, токен, CLI |

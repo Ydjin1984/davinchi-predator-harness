@@ -72,6 +72,7 @@ impl Store {
                 agent_id TEXT NOT NULL,
                 goal TEXT NOT NULL,
                 status TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'deep',
                 plan TEXT NOT NULL DEFAULT '[]',
                 current_step INTEGER NOT NULL DEFAULT 0,
                 iteration INTEGER NOT NULL DEFAULT 0,
@@ -187,8 +188,35 @@ impl Store {
         // Lightweight migration for existing databases created before call_id
         // was added; a duplicate-column error is expected and harmless.
         let _ = conn.execute("ALTER TABLE approvals ADD COLUMN call_id TEXT", []);
+        // Tasks gained an execution mode (fast/deep) after the first release.
+        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN mode TEXT NOT NULL DEFAULT 'deep'", []);
         // MCP servers gained an env map (API keys, tokens, proxies) in 0.4.2.
         let _ = conn.execute("ALTER TABLE mcp_servers ADD COLUMN env TEXT NOT NULL DEFAULT '{}'", []);
+        // Messages form a tree so a session can be forked at any point.
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN parent_id TEXT", []);
+        // Compaction records replace older messages in the model context while
+        // the original rows stay untouched.
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS compactions (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                first_kept_message_id TEXT,
+                tokens_before INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_compactions_session ON compactions(session_id, created_at);
+            CREATE TABLE IF NOT EXISTS task_steering (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                consumed INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_steering_task ON task_steering(task_id, consumed);
+            "#,
+        )?;
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
 
@@ -263,11 +291,23 @@ impl Store {
 
     pub fn add_message(&self, m: &Message) -> Result<()> {
         let c = self.conn.lock();
+        // An explicit parent wins (a fork copies a path); otherwise the message
+        // continues the current branch of its session.
+        let parent = match &m.parent_id {
+            Some(id) => Some(id.clone()),
+            None => c
+                .query_row(
+                    "SELECT id FROM messages WHERE session_id=?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    params![m.session_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok(),
+        };
         c.execute(
-            "INSERT OR REPLACE INTO messages(id,session_id,task_id,role,content,name,tool_calls,tool_call_id,created_at,tokens)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            "INSERT OR REPLACE INTO messages(id,session_id,parent_id,task_id,role,content,name,tool_calls,tool_call_id,created_at,tokens)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![
-                m.id, m.session_id, m.task_id, role_str(m.role), m.content, m.name,
+                m.id, m.session_id, parent, m.task_id, role_str(m.role), m.content, m.name,
                 serde_json::to_string(&m.tool_calls)?, m.tool_call_id, m.created_at.to_rfc3339(), m.tokens as i64
             ],
         )?;
@@ -280,8 +320,8 @@ impl Store {
         // useless to both the model and the GUI if we return its first N
         // messages. Select the newest N, then restore chronological order.
         let mut stmt = c.prepare(
-            "SELECT id,session_id,task_id,role,content,name,tool_calls,tool_call_id,created_at,tokens,rid FROM (
-                 SELECT rowid AS rid, id,session_id,task_id,role,content,name,tool_calls,tool_call_id,created_at,tokens
+            "SELECT id,session_id,parent_id,task_id,role,content,name,tool_calls,tool_call_id,created_at,tokens,rid FROM (
+                 SELECT rowid AS rid, id,session_id,parent_id,task_id,role,content,name,tool_calls,tool_call_id,created_at,tokens
                  FROM messages WHERE session_id=?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2
              ) ORDER BY created_at ASC, rid ASC",
         )?;
@@ -292,7 +332,7 @@ impl Store {
     pub fn messages_for_task(&self, task_id: &str) -> Result<Vec<Message>> {
         let c = self.conn.lock();
         let mut stmt = c.prepare(
-            "SELECT id,session_id,task_id,role,content,name,tool_calls,tool_call_id,created_at,tokens
+            "SELECT id,session_id,parent_id,task_id,role,content,name,tool_calls,tool_call_id,created_at,tokens
              FROM messages WHERE task_id=?1 ORDER BY created_at ASC, rowid ASC",
         )?;
         let rows = stmt.query_map(params![task_id], map_message)?;
@@ -304,16 +344,17 @@ impl Store {
     pub fn save_task(&self, t: &Task) -> Result<()> {
         let c = self.conn.lock();
         c.execute(
-            "INSERT INTO tasks(id,session_id,parent_id,agent_id,goal,status,plan,current_step,iteration,input_tokens,output_tokens,
+            "INSERT INTO tasks(id,session_id,parent_id,agent_id,goal,status,mode,plan,current_step,iteration,input_tokens,output_tokens,
                 created_at,updated_at,started_at,deadline_at,result,error,blocked_reason,approval_id,verify_rounds,no_progress_rounds,last_progress_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
-             ON CONFLICT(id) DO UPDATE SET status=excluded.status,plan=excluded.plan,current_step=excluded.current_step,
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
+             ON CONFLICT(id) DO UPDATE SET status=excluded.status,mode=excluded.mode,plan=excluded.plan,current_step=excluded.current_step,
                 iteration=excluded.iteration,input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens,
                 updated_at=excluded.updated_at,started_at=excluded.started_at,deadline_at=excluded.deadline_at,
                 result=excluded.result,error=excluded.error,blocked_reason=excluded.blocked_reason,approval_id=excluded.approval_id,
                 verify_rounds=excluded.verify_rounds,no_progress_rounds=excluded.no_progress_rounds,last_progress_at=excluded.last_progress_at",
             params![
                 t.id, t.session_id, t.parent_id, t.agent_id, t.goal, t.status.as_str(),
+                mode_str(t.mode),
                 serde_json::to_string(&t.plan)?, t.current_step as i64, t.iteration as i64,
                 t.input_tokens as i64, t.output_tokens as i64, t.created_at.to_rfc3339(), t.updated_at.to_rfc3339(),
                 t.started_at.map(|d| d.to_rfc3339()), t.deadline_at.map(|d| d.to_rfc3339()),
@@ -322,6 +363,137 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    // ---------------- steering ----------------
+
+    /// Queues a message that the running task picks up before its next turn.
+    pub fn add_steering(&self, task_id: &str, content: &str) -> Result<String> {
+        let id = crate::model::new_id();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO task_steering(id,task_id,content,created_at,consumed) VALUES(?1,?2,?3,?4,0)",
+            params![id, task_id, content, crate::model::now().to_rfc3339()],
+        )?;
+        Ok(id)
+    }
+
+    /// Takes every pending message for the task and marks it consumed.
+    pub fn take_steering(&self, task_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id,content FROM task_steering WHERE task_id=?1 AND consumed=0 ORDER BY created_at ASC",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![task_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (id, _) in &rows {
+            conn.execute("UPDATE task_steering SET consumed=1 WHERE id=?1", params![id])?;
+        }
+        Ok(rows.into_iter().map(|(_, content)| content).collect())
+    }
+
+    pub fn pending_steering(&self, task_id: &str) -> Result<usize> {
+        let conn = self.conn.lock();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM task_steering WHERE task_id=?1 AND consumed=0",
+            params![task_id],
+            |r| r.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
+    // ---------------- branches ----------------
+
+    /// Creates a new session holding the branch that ends at the given message.
+    /// The original session is untouched, so both alternatives stay available.
+    pub fn fork_session(&self, session_id: &str, at_message_id: &str, title: &str) -> Result<Session> {
+        let original = self
+            .get_session(session_id)?
+            .ok_or_else(|| HarnessError::NotFound(format!("session {session_id}")))?;
+        let messages = self.list_messages(session_id, 10_000)?;
+        let Some(position) = messages.iter().position(|m| m.id == at_message_id) else {
+            return Err(HarnessError::NotFound(format!("message {at_message_id}")));
+        };
+
+        // Follow parent links when the chain is intact; older rows may lack
+        // them, in which case the chronological prefix is the branch.
+        let by_id: std::collections::HashMap<&str, &Message> =
+            messages.iter().map(|m| (m.id.as_str(), m)).collect();
+        let mut path: Vec<Message> = Vec::new();
+        let mut cursor: Option<&Message> = Some(&messages[position]);
+        let mut guard = 0;
+        while let Some(msg) = cursor {
+            path.push(msg.clone());
+            guard += 1;
+            if guard > 10_000 {
+                break;
+            }
+            cursor = msg
+                .parent_id
+                .as_deref()
+                .and_then(|parent| by_id.get(parent).copied());
+        }
+        if path.len() == 1 && position > 0 {
+            path = messages[..=position].to_vec();
+        }
+        path.reverse();
+
+        let mut session = Session::new(title, &original.agent_id);
+        self.create_session(&session)?;
+        let mut parent: Option<String> = None;
+        for message in path {
+            let mut copy = message.clone();
+            copy.id = new_id();
+            copy.session_id = session.id.clone();
+            copy.parent_id = parent.clone();
+            copy.task_id = None;
+            self.add_message(&copy)?;
+            parent = Some(copy.id.clone());
+        }
+        session.updated_at = now();
+        self.touch_session(&session.id)?;
+        Ok(session)
+    }
+
+    // ---------------- compactions ----------------
+
+    pub fn save_compaction(&self, c: &Compaction) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO compactions(id,session_id,summary,first_kept_message_id,tokens_before,created_at)
+             VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                c.id,
+                c.session_id,
+                c.summary,
+                c.first_kept_message_id,
+                c.tokens_before as i64,
+                c.created_at.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn latest_compaction(&self, session_id: &str) -> Result<Option<Compaction>> {
+        let conn = self.conn.lock();
+        let row = conn.query_row(
+            "SELECT id,session_id,summary,first_kept_message_id,tokens_before,created_at
+             FROM compactions WHERE session_id=?1 ORDER BY created_at DESC LIMIT 1",
+            params![session_id],
+            |r| {
+                Ok(Compaction {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    summary: r.get(2)?,
+                    first_kept_message_id: r.get(3)?,
+                    tokens_before: r.get::<_, i64>(4)? as usize,
+                    created_at: dt(&r.get::<_, String>(5)?),
+                })
+            },
+        )
+        .optional()?;
+        Ok(row)
     }
 
     pub fn get_task(&self, id: &str) -> Result<Option<Task>> {
@@ -846,19 +1018,27 @@ fn map_session(r: &Row<'_>) -> rusqlite::Result<Session> {
 }
 
 fn map_message(r: &Row<'_>) -> rusqlite::Result<Message> {
-    let tc: String = r.get(6)?;
+    let tc: String = r.get("tool_calls")?;
     Ok(Message {
-        id: r.get(0)?,
-        session_id: r.get(1)?,
-        task_id: r.get(2)?,
-        role: parse_role(&r.get::<_, String>(3)?),
-        content: r.get(4)?,
-        name: r.get(5)?,
+        id: r.get("id")?,
+        session_id: r.get("session_id")?,
+        parent_id: r.get("parent_id").ok().flatten(),
+        task_id: r.get("task_id")?,
+        role: parse_role(&r.get::<_, String>("role")?),
+        content: r.get("content")?,
+        name: r.get("name")?,
         tool_calls: serde_json::from_str(&tc).unwrap_or_default(),
-        tool_call_id: r.get(7)?,
-        created_at: dt(&r.get::<_, String>(8)?),
-        tokens: r.get::<_, i64>(9)? as usize,
+        tool_call_id: r.get("tool_call_id")?,
+        created_at: dt(&r.get::<_, String>("created_at")?),
+        tokens: r.get::<_, i64>("tokens")? as usize,
     })
+}
+
+fn mode_str(mode: TaskMode) -> &'static str {
+    match mode {
+        TaskMode::Fast => "fast",
+        TaskMode::Deep => "deep",
+    }
 }
 
 fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
@@ -880,6 +1060,10 @@ fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
             "BLOCKED" => TaskStatus::Blocked,
             "CANCELLED" => TaskStatus::Cancelled,
             _ => TaskStatus::Created,
+        },
+        mode: match r.get::<_, Option<String>>("mode")?.as_deref() {
+            Some("fast") => TaskMode::Fast,
+            _ => TaskMode::Deep,
         },
         plan: serde_json::from_str(&plan).unwrap_or_default(),
         current_step: r.get::<_, i64>("current_step")? as usize,
@@ -1042,5 +1226,84 @@ mod tests {
         s.resolve_approval(&a.id, true, true).unwrap();
         assert!(s.pending_approvals().unwrap().is_empty());
         assert_eq!(s.get_approval(&a.id).unwrap().unwrap().status, ApprovalStatus::Approved);
+    }
+
+    #[test]
+    fn fork_copies_the_branch_ending_at_a_message() {
+        let s = Store::open_in_memory().unwrap();
+        let sess = Session::new("orig", "orchestrator");
+        s.create_session(&sess).unwrap();
+        let m1 = Message::new(&sess.id, Role::User, "one");
+        s.add_message(&m1).unwrap();
+        let m2 = Message::new(&sess.id, Role::Assistant, "two");
+        s.add_message(&m2).unwrap();
+        let m3 = Message::new(&sess.id, Role::User, "three");
+        s.add_message(&m3).unwrap();
+
+        let fork = s.fork_session(&sess.id, &m2.id, "branch").unwrap();
+        let copied = s.list_messages(&fork.id, 100).unwrap();
+        assert_eq!(copied.len(), 2);
+        assert_eq!(copied[0].content, "one");
+        assert_eq!(copied[1].content, "two");
+        assert_eq!(copied[1].parent_id.as_deref(), Some(copied[0].id.as_str()));
+        assert_eq!(s.list_messages(&sess.id, 100).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn steering_messages_are_taken_once() {
+        let s = Store::open_in_memory().unwrap();
+        let sess = Session::new("steer", "orchestrator");
+        s.create_session(&sess).unwrap();
+        let task = Task::new(&sess.id, "orchestrator", "work");
+        s.save_task(&task).unwrap();
+        s.add_steering(&task.id, "first").unwrap();
+        s.add_steering(&task.id, "second").unwrap();
+        assert_eq!(s.pending_steering(&task.id).unwrap(), 2);
+        assert_eq!(
+            s.take_steering(&task.id).unwrap(),
+            vec!["first".to_string(), "second".to_string()]
+        );
+        assert_eq!(s.pending_steering(&task.id).unwrap(), 0);
+        assert!(s.take_steering(&task.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn compaction_roundtrip_keeps_the_latest_boundary() {
+        let s = Store::open_in_memory().unwrap();
+        let sess = Session::new("cmp", "orchestrator");
+        s.create_session(&sess).unwrap();
+        let first = Compaction {
+            id: "c1".into(),
+            session_id: sess.id.clone(),
+            summary: "old".into(),
+            first_kept_message_id: Some("m1".into()),
+            tokens_before: 100,
+            created_at: now(),
+        };
+        s.save_compaction(&first).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = Compaction {
+            id: "c2".into(),
+            session_id: sess.id.clone(),
+            summary: "new".into(),
+            first_kept_message_id: None,
+            tokens_before: 200,
+            created_at: now(),
+        };
+        s.save_compaction(&second).unwrap();
+        let latest = s.latest_compaction(&sess.id).unwrap().unwrap();
+        assert_eq!(latest.id, "c2");
+        assert_eq!(latest.tokens_before, 200);
+    }
+
+    #[test]
+    fn task_mode_survives_the_database() {
+        let s = Store::open_in_memory().unwrap();
+        let sess = Session::new("mode", "orchestrator");
+        s.create_session(&sess).unwrap();
+        let mut task = Task::new(&sess.id, "orchestrator", "fast one");
+        task.mode = TaskMode::Fast;
+        s.save_task(&task).unwrap();
+        assert_eq!(s.get_task(&task.id).unwrap().unwrap().mode, TaskMode::Fast);
     }
 }

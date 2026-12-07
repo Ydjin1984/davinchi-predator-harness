@@ -444,6 +444,14 @@ public partial class MainWindow : Window
                     _lastContextTotal = (long)Num(rep, "total_tokens");
                 }
                 break;
+            case "task.steering":
+                AddActionNote($"{DateTime.Now:HH:mm:ss}  ↗ агент получил вмешательство", "#60A5FA");
+                break;
+            case "context.compacted":
+                AddActionNote(
+                    $"{DateTime.Now:HH:mm:ss}  ⇩ контекст сжат · было {Num(data, "tokens_before"):N0} ток., отброшено {Num(data, "dropped_messages"):N0} сообщ.",
+                    "#7C8AA0");
+                break;
             case "task.created":
                 AddTaskMarker(taskId ?? "", SplitAttachments(S(data, "goal")).Body);
                 AddActionNote($"{DateTime.Now:HH:mm:ss}  ▶ задача запущена", "#7C8AA0");
@@ -604,7 +612,7 @@ public partial class MainWindow : Window
         // events cannot repaint the task panel of the newly opened session.
         _taskId = null;
         _streaming = false;
-        SendButton.IsEnabled = true;
+        UpdateSendButton();
         StopButton.IsEnabled = false;
         var detail = await _api.GetAsync($"/api/sessions/{id}");
         if (detail.TryGetProperty("session", out var session))
@@ -673,9 +681,44 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// While a task runs the same button/field steer it: the message is queued
+    /// and delivered before the agent's next turn.
+    /// </summary>
+    private async Task SteerAsync()
+    {
+        if (_api == null || _taskId == null) return;
+        var text = InputBox.Text?.Trim() ?? "";
+        if (string.IsNullOrEmpty(text)) return;
+        try
+        {
+            var result = await _api.PostAsync($"/api/tasks/{_taskId}/steer", new { message = text });
+            InputBox.Text = "";
+            var pending = (long)Num(result, "pending");
+            AddActionNote($"{DateTime.Now:HH:mm:ss}  ↗ вмешательство отправлено (в очереди: {pending})", "#60A5FA");
+            SetStatus("Агент получит сообщение после текущего шага.");
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("ERROR", "Steer failed", ex);
+            SetStatus("Вмешательство: " + ex.Message);
+        }
+    }
+
+    private void UpdateSendButton()
+    {
+        SendButton.IsEnabled = !_sending;
+        SendButton.Content = _streaming ? "Вмешаться ↗" : "Отправить ↵";
+    }
+
     private async Task SendAsync()
     {
-        if (_api == null || _streaming || _sending) return;
+        if (_api == null || _sending) return;
+        if (_streaming)
+        {
+            await SteerAsync();
+            return;
+        }
         var text = InputBox.Text?.Trim() ?? "";
         var pending = _pendingAttachments.ToList();
         if (string.IsNullOrEmpty(text) && pending.Count == 0) return;
@@ -683,7 +726,7 @@ public partial class MainWindow : Window
         // await before _streaming flips, so a second click used to create a
         // second session and re-upload the same files.
         _sending = true;
-        SendButton.IsEnabled = false;
+        UpdateSendButton();
         InputBox.Text = "";
         DebugLog.Write("INFO", $"Send: agent={SelectedAgentId()} chars={text.Length} files={pending.Count} session={_sessionId ?? "-"}");
         try
@@ -736,10 +779,11 @@ public partial class MainWindow : Window
             ResetPlanCard();
             SetTaskStatus("PLANNING");
             _streaming = true;
-            SendButton.IsEnabled = false;
+            UpdateSendButton();
             StopButton.IsEnabled = true;
             ComposerHint.Text = pending.Count > 0 ? "Агент выполняется · вложения загружены" : "Агент выполняется…";
-            var resp = await _api.PostAsync("/api/chat", new { session_id = _sessionId, agent_id = SelectedAgentId(), message = messageForAgent });
+            var mode = (ModeCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "deep";
+            var resp = await _api.PostAsync("/api/chat", new { session_id = _sessionId, agent_id = SelectedAgentId(), message = messageForAgent, mode });
             if (resp.TryGetProperty("task", out var task))
             {
                 _taskId = S(task, "id");
@@ -764,7 +808,7 @@ public partial class MainWindow : Window
         finally
         {
             _sending = false;
-            SendButton.IsEnabled = !_streaming;
+            UpdateSendButton();
         }
     }
 
@@ -819,7 +863,7 @@ public partial class MainWindow : Window
         RenderTaskQueue();
         SetTaskStatus("IDLE");
         ApprovalPanel.IsVisible = false;
-        SendButton.IsEnabled = true;
+        UpdateSendButton();
         StopButton.IsEnabled = false;
         PauseButton.IsEnabled = false;
         ResumeButton.IsEnabled = false;
@@ -943,7 +987,7 @@ public partial class MainWindow : Window
         ScrollToEnd();
     }
 
-    private void AddMessageBubble(string role, string text, IReadOnlyList<ChatAttachment>? attachments = null)
+    private void AddMessageBubble(string role, string text, IReadOnlyList<ChatAttachment>? attachments = null, string? messageId = null)
     {
         var isUser = role == "user";
         var body = text;
@@ -966,7 +1010,7 @@ public partial class MainWindow : Window
         var border = new Border { Classes = { "message" }, Child = stack, HorizontalAlignment = isUser ? HorizontalAlignment.Right : HorizontalAlignment.Stretch, MaxWidth = isUser ? 820 : double.PositiveInfinity };
         if (isUser) border.Classes.Add("user");
         var copyText = body + (files.Count > 0 ? "\n[вложения: " + string.Join(", ", files.Select(f => f.Name)) + "]" : "");
-        AttachCopyMenu(border, () => copyText);
+        AttachCopyMenu(border, () => copyText, messageId);
         MessagesPanel.Children.Add(border);
         _transcript.Add($"{title}:\n{copyText}");
         ScrollToEnd();
@@ -1298,11 +1342,46 @@ public partial class MainWindow : Window
         return grid;
     }
 
-    private void AttachCopyMenu(Control target, Func<string> text)
+    private void AttachCopyMenu(Control target, Func<string> text, string? messageId = null)
     {
-        var item = new MenuItem { Header = "Копировать сообщение" };
-        item.Click += (_, _) => CopyToClipboard(text());
-        target.ContextMenu = new ContextMenu { ItemsSource = new[] { item } };
+        var items = new List<MenuItem>();
+        var copy = new MenuItem { Header = "Копировать сообщение" };
+        copy.Click += (_, _) => CopyToClipboard(text());
+        items.Add(copy);
+        if (!string.IsNullOrEmpty(messageId))
+        {
+            var fork = new MenuItem { Header = "Ответвить отсюда" };
+            fork.Click += async (_, _) => await ForkFromMessageAsync(messageId!);
+            items.Add(fork);
+        }
+        target.ContextMenu = new ContextMenu { ItemsSource = items };
+    }
+
+    /// <summary>Creates a separate session with the branch that ends at this message.</summary>
+    private async Task ForkFromMessageAsync(string messageId)
+    {
+        if (_api == null || string.IsNullOrEmpty(_sessionId)) return;
+        try
+        {
+            var title = (ChatTitle.Text ?? "Диалог") + " · ветка";
+            var result = await _api.PostAsync($"/api/sessions/{_sessionId}/fork", new { message_id = messageId, title });
+            var session = result.TryGetProperty("session", out var s) ? s : default;
+            var id = S(session, "id");
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                SetStatus("Ветка не создана: runtime не вернул сессию.");
+                return;
+            }
+            await LoadSessionsAsync();
+            await OpenSessionAsync(id);
+            ShowChat();
+            SetStatus("Создана ветка от сообщения. Оригинал сохранён.");
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write("ERROR", "fork failed", ex);
+            SetStatus("Ветка: " + ex.Message);
+        }
     }
 
     private async void CopyToClipboard(string text)
@@ -1920,7 +1999,7 @@ public partial class MainWindow : Window
                 switch (item.Kind)
                 {
                     case "message":
-                        AddMessageBubble(S(item.Data, "role"), S(item.Data, "content"));
+                        AddMessageBubble(S(item.Data, "role"), S(item.Data, "content"), null, S(item.Data, "id"));
                         break;
                     case "tool.started":
                         AddActionFromEvent(item.Data);
@@ -1970,7 +2049,7 @@ public partial class MainWindow : Window
             {
                 _taskId = S(active, "id");
                 _streaming = S(active, "status") is not "WAITING_APPROVAL";
-                SendButton.IsEnabled = !_streaming;
+                UpdateSendButton();
                 StopButton.IsEnabled = true;
                 UpdateTaskHeader(active);
                 TopTaskText.Text = "task " + _taskId[..Math.Min(8, _taskId.Length)];
@@ -2081,7 +2160,7 @@ public partial class MainWindow : Window
         _deltaTimer?.Stop();
         var wasStreaming = _streaming;
         _streaming = false;
-        SendButton.IsEnabled = true;
+        UpdateSendButton();
         StopButton.IsEnabled = false;
         // task.status(COMPLETED) and task.completed both land here; commit the
         // answer to the copy transcript only once per turn.
@@ -3261,6 +3340,11 @@ public partial class MainWindow : Window
         SettingsWorkspaceBox.Text = _workspace;
         SettingsApiText.Text = $"API: {_backend.BaseUrl} (loopback)";
         SettingsConfigText.Text = $"Конфигурация: {_backend.ConfigPath}";
+        if (cfg.TryGetProperty("context_files", out var ctxFiles)
+            && ctxFiles.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            ContextFilesCheck.IsChecked = ctxFiles.GetBoolean();
+        }
         if (cfg.TryGetProperty("permissions", out var permissions))
         {
             if (permissions.TryGetProperty("auto_approve_tools", out var auto)
@@ -3286,7 +3370,8 @@ public partial class MainWindow : Window
             {
                 workspace_root = SettingsWorkspaceBox.Text,
                 language = (SettingsLanguageCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "ru",
-                full_fs_access = FullFsAccessCheck.IsChecked == true
+                full_fs_access = FullFsAccessCheck.IsChecked == true,
+                context_files = ContextFilesCheck.IsChecked == true
             });
             _workspace = S(saved, "workspace_root", SettingsWorkspaceBox.Text ?? "");
             _fullFsAccess = FullFsAccessCheck.IsChecked == true;
@@ -3294,6 +3379,22 @@ public partial class MainWindow : Window
             SetStatus("Настройки сохранены. Новая рабочая папка действует сразу.");
         }
         catch (Exception ex) { SetStatus(ex.Message); }
+    }
+
+    private async void OnCompactClick(object? sender, RoutedEventArgs e)
+    {
+        if (_api == null || string.IsNullOrEmpty(_sessionId))
+        {
+            SetStatus("Откройте сессию, чтобы сжать её контекст.");
+            return;
+        }
+        try
+        {
+            var result = await _api.PostAsync($"/api/sessions/{_sessionId}/compact", new { });
+            var ok = result.TryGetProperty("compaction", out var c) && c.ValueKind == JsonValueKind.Object;
+            SetStatus(ok ? "Контекст сессии сжат в сводку." : "Сжимать нечего: история ещё короткая.");
+        }
+        catch (Exception ex) { SetStatus("Сжатие: " + ex.Message); }
     }
 
     private void OnOpenDataClick(object? sender, RoutedEventArgs e)

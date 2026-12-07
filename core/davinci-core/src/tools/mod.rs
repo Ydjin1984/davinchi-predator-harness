@@ -27,6 +27,9 @@ pub struct ToolContext {
     pub events: EventBus,
     pub permissions: PermissionManager,
     pub memory: Arc<MemoryManager>,
+    pub skills: Arc<crate::skills::SkillRegistry>,
+    /// Registry for tools that invoke other tools (batch_tools).
+    pub registry: Option<ToolRegistry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

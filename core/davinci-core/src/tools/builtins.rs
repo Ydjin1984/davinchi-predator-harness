@@ -32,8 +32,10 @@ pub fn all() -> Vec<Arc<dyn Tool>> {
         Arc::new(UiWait),
         Arc::new(WindowActivate),
         Arc::new(WindowClose),
+        Arc::new(BatchTools),
         Arc::new(SkillList),
         Arc::new(SkillRead),
+        Arc::new(SkillSearch),
         Arc::new(AppOpen),
         Arc::new(SystemNotify),
         Arc::new(SystemInfo),
@@ -750,19 +752,145 @@ impl Tool for UiWait {
 }
 
 
+pub struct BatchTools;
+#[async_trait]
+impl Tool for BatchTools {
+    fn def(&self) -> ToolDef {
+        def(
+            "batch_tools",
+            "Выполнить несколько инструментов за один вызов (параллельно) и получить краткую сводку. \
+             Разрешены только READ_ONLY инструменты; длинный вывод усекается, полный текст доступен через отдельный вызов.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "calls":{
+                        "type":"array",
+                        "minItems":1,
+                        "maxItems":16,
+                        "items":{
+                            "type":"object",
+                            "properties":{"name":{"type":"string"},"arguments":{"type":"object"}},
+                            "required":["name"]
+                        }
+                    },
+                    "max_output_chars":{"type":"integer"}
+                },
+                "required":["calls"]
+            }),
+            ToolPermission::ReadOnly,
+        )
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let calls = args.get("calls").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        if calls.is_empty() {
+            return Err(HarnessError::InvalidInput("calls is empty".into()));
+        }
+        if calls.len() > 16 {
+            return Err(HarnessError::InvalidInput("too many calls: 16 is the limit".into()));
+        }
+        let max_chars = args
+            .get("max_output_chars")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(400)
+            .clamp(80, 4_000) as usize;
+        let registry = ctx
+            .registry
+            .clone()
+            .ok_or_else(|| HarnessError::Tool("batch_tools is not available here".into()))?;
+
+        let mut jobs = Vec::new();
+        for call in &calls {
+            let name = call.get("name").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
+            if name.is_empty() {
+                return Err(HarnessError::InvalidInput("call name is required".into()));
+            }
+            if name == "batch_tools" {
+                return Err(HarnessError::InvalidInput("batch_tools cannot call itself".into()));
+            }
+            let tool = registry
+                .get(&name)
+                .ok_or_else(|| HarnessError::InvalidInput(format!("unknown tool {name}")))?;
+            if tool.def().permission != ToolPermission::ReadOnly {
+                return Err(HarnessError::InvalidInput(format!(
+                    "{name} changes state; batch_tools runs READ_ONLY tools only"
+                )));
+            }
+            let call_args = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            jobs.push((name, tool, call_args));
+        }
+
+        let started = std::time::Instant::now();
+        let futures = jobs.into_iter().map(|(name, tool, call_args)| {
+            let ctx = ctx.clone();
+            async move {
+                let t0 = std::time::Instant::now();
+                let result = tool.execute(&ctx, call_args).await;
+                (name, result, t0.elapsed().as_millis() as u64)
+            }
+        });
+        let results = futures_util::future::join_all(futures).await;
+
+        let mut items = Vec::new();
+        let mut ok = 0usize;
+        for (name, result, ms) in results {
+            match result {
+                Ok(out) => {
+                    if !out.is_error {
+                        ok += 1;
+                    }
+                    items.push(json!({
+                        "tool": name,
+                        "ok": !out.is_error,
+                        "ms": ms,
+                        "chars": out.content.chars().count(),
+                        "preview": preview_chars(&out.content, max_chars),
+                    }));
+                }
+                Err(e) => items.push(json!({"tool": name, "ok": false, "ms": ms, "error": e.to_string()})),
+            }
+        }
+        Ok(ToolOutput::ok_json(json!({
+            "calls": items.len(),
+            "ok": ok,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+            "results": items,
+        })))
+    }
+}
+
+fn preview_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().take(max).collect::<String>() + "…"
+}
+
 pub struct SkillList;
 #[async_trait]
 impl Tool for SkillList {
     fn def(&self) -> ToolDef {
         def(
             "skill_list",
-            "Список встроенных методик (скиллов): self-improvement, computer-use и другие.",
+            "Каталог навыков (скиллов): встроенные, пользовательские и проектные. Только имя и описание.",
             json!({"type":"object","properties":{}}),
             ToolPermission::ReadOnly,
         )
     }
-    async fn execute(&self, _ctx: &ToolContext, _args: Value) -> Result<ToolOutput> {
-        Ok(ToolOutput::ok_json(crate::skills::list()))
+    async fn execute(&self, ctx: &ToolContext, _args: Value) -> Result<ToolOutput> {
+        let entries = ctx.skills.list();
+        Ok(ToolOutput::ok_json(json!({
+            "count": entries.len(),
+            "skills": entries
+                .iter()
+                .map(|s| json!({
+                    "name": s.name,
+                    "description": s.description,
+                    "source": s.source,
+                    "path": s.path,
+                    "disable_model_invocation": s.disable_model_invocation,
+                }))
+                .collect::<Vec<_>>()
+        })))
     }
 }
 
@@ -772,23 +900,48 @@ impl Tool for SkillRead {
     fn def(&self) -> ToolDef {
         def(
             "skill_read",
-            "Прочитать методику целиком по имени (см. skill_list). Следуй шагам и чеклисту из неё.",
+            "Прочитать навык целиком по имени (см. skill_list или skill_search). Следуй шагам и чеклисту из него.",
             json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
             ToolPermission::ReadOnly,
         )
     }
-    async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         let name = args.get("name").and_then(|v| v.as_str()).unwrap_or_default();
-        match crate::skills::get(name) {
-            Some(skill) => Ok(ToolOutput::ok(skill.body)),
+        match ctx.skills.read(name) {
+            Some((body, path)) => Ok(ToolOutput::ok(format!("[{path}]\n{body}"))),
             None => {
-                let available: Vec<&str> = crate::skills::SKILLS.iter().map(|s| s.name).collect();
+                let available: Vec<String> = ctx.skills.list().iter().take(20).map(|s| s.name.clone()).collect();
                 Err(HarnessError::InvalidInput(format!(
                     "unknown skill {name}; available: {}",
                     available.join(", ")
                 )))
             }
         }
+    }
+}
+
+pub struct SkillSearch;
+#[async_trait]
+impl Tool for SkillSearch {
+    fn def(&self) -> ToolDef {
+        def(
+            "skill_search",
+            "Найти навык по запросу, когда каталог большой. Возвращает имя и описание лучших совпадений.",
+            json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}),
+            ToolPermission::ReadOnly,
+        )
+    }
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let query = args.get("query").and_then(|v| v.as_str()).unwrap_or_default();
+        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8).min(50) as usize;
+        let hits = ctx.skills.search(query, limit);
+        Ok(ToolOutput::ok_json(json!({
+            "count": hits.len(),
+            "skills": hits
+                .iter()
+                .map(|s| json!({"name": s.name, "description": s.description, "source": s.source}))
+                .collect::<Vec<_>>()
+        })))
     }
 }
 
@@ -918,6 +1071,63 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::events::EventBus;
+    use crate::memory::MemoryManager;
+    use crate::permissions::PermissionManager;
+    use crate::store::Store;
+    use std::sync::Arc;
+
+    fn ctx() -> ToolContext {
+        let store = Store::open_in_memory().unwrap();
+        let cfg = AppConfig::default();
+        ToolContext {
+            workspace: std::env::temp_dir(),
+            config: cfg.clone(),
+            task_id: None,
+            agent_id: None,
+            session_id: None,
+            store: store.clone(),
+            events: EventBus::default(),
+            permissions: PermissionManager::new(cfg.permissions.clone()),
+            memory: Arc::new(MemoryManager::new(store)),
+            skills: Arc::new(crate::skills::SkillRegistry::new()),
+            registry: Some(ToolRegistry::with_builtins()),
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_runs_read_only_tools() {
+        let c = ctx();
+        let out = BatchTools
+            .execute(
+                &c,
+                json!({"calls":[
+                    {"name":"system_info","arguments":{}},
+                    {"name":"skill_list","arguments":{}}
+                ]}),
+            )
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(v["calls"], 2);
+        assert_eq!(v["ok"], 2);
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_state_changing_tools() {
+        let c = ctx();
+        let err = BatchTools
+            .execute(&c, json!({"calls":[{"name":"fs_write","arguments":{"path":"x","content":"y"}}]}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("READ_ONLY"), "{err}");
+    }
+}
+
 #[allow(dead_code)]
 fn hash(s: &str) -> String {
     let mut h = Sha256::new();
@@ -947,6 +1157,8 @@ mod tests {
             events: EventBus::default(),
             permissions: PermissionManager::new(cfg.permissions.clone()),
             memory: Arc::new(MemoryManager::new(store)),
+            skills: Arc::new(crate::skills::SkillRegistry::new()),
+            registry: None,
         };
         let out = ShellRun
             .execute(

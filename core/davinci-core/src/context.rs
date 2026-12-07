@@ -83,11 +83,18 @@ pub struct ContextManager {
     pub reserve_output: usize,
     pub compact_threshold: f64,
     pub keep_recent: usize,
+    /// Tokens that stay verbatim when the session is compacted by the model.
+    pub keep_recent_tokens: usize,
 }
 
 impl Default for ContextManager {
     fn default() -> Self {
-        Self { reserve_output: 4096, compact_threshold: 0.72, keep_recent: 12 }
+        Self {
+            reserve_output: 4096,
+            compact_threshold: 0.72,
+            keep_recent: 12,
+            keep_recent_tokens: 20_000,
+        }
     }
 }
 
@@ -108,6 +115,20 @@ impl ContextManager {
         budget: usize,
         tool_schema_tokens: usize,
     ) -> ContextBuild {
+        self.build_with(system, history, incoming, budget, tool_schema_tokens, true)
+    }
+
+    /// Same as build, but the deterministic summary pass can be disabled when
+    /// the session was already compacted by the model.
+    pub fn build_with(
+        &self,
+        system: &str,
+        history: &[Message],
+        incoming: &[Message],
+        budget: usize,
+        tool_schema_tokens: usize,
+        allow_compact: bool,
+    ) -> ContextBuild {
         let budget = budget.max(4096);
         let usable = budget.saturating_sub(self.reserve_output).max(2048);
         let system_tokens = estimate_tokens(system);
@@ -120,7 +141,7 @@ impl ContextManager {
         let mut dropped = 0usize;
         let mut summary: Option<String> = None;
 
-        if total as f64 > usable as f64 * self.compact_threshold && working.len() > self.keep_recent {
+        if allow_compact && total as f64 > usable as f64 * self.compact_threshold && working.len() > self.keep_recent {
             compacted = true;
             let split = working.len().saturating_sub(self.keep_recent);
             let (old, recent) = working.split_at(split);
@@ -265,6 +286,21 @@ mod tests {
         let payload = "{\"a\":1,\"b\":[1,2,3,4,5],\"c\":\"0011223344556677\"}".repeat(50);
         let t = estimate_tokens(&payload);
         assert!(t > 500, "symbol-heavy payload under-estimated: {t}");
+    }
+
+    #[test]
+    fn compaction_can_be_disabled_after_a_model_summary() {
+        let mut msgs = Vec::new();
+        for i in 0..40 {
+            msgs.push(Message::new("s", Role::User, format!("шаг {i}: не потеряй главную цель")));
+            msgs.push(Message::new("s", Role::Assistant, "ok ".repeat(200)));
+        }
+        let cm = ContextManager { keep_recent: 4, ..Default::default() };
+        let b = cm.build_with("system", &msgs, &[], 4096, 200, false);
+        // No extra deterministic summary on top of the model's one; the hard
+        // trim may still drop messages that do not fit the budget.
+        assert!(!b.report.compacted);
+        assert!(b.report.summary.is_none());
     }
 
     #[test]

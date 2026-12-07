@@ -80,6 +80,9 @@ pub struct ToolCall {
 pub struct Message {
     pub id: String,
     pub session_id: String,
+    /// Previous message on this branch; a fork copies the path, not the whole session.
+    #[serde(default)]
+    pub parent_id: Option<String>,
     pub task_id: Option<String>,
     pub role: Role,
     pub content: String,
@@ -99,6 +102,7 @@ impl Message {
         Self {
             id: new_id(),
             session_id: session_id.into(),
+            parent_id: None,
             task_id: None,
             role,
             content: content.into(),
@@ -135,6 +139,17 @@ pub struct PlanStep {
     pub note: Option<String>,
 }
 
+/// How much process the runtime puts around one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskMode {
+    /// pi-style: answer directly, no plan requirement, no review pass.
+    Fast,
+    /// Full harness: plan, tools, independent verification.
+    #[default]
+    Deep,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
@@ -143,6 +158,9 @@ pub struct Task {
     pub agent_id: String,
     pub goal: String,
     pub status: TaskStatus,
+    /// Default keeps tasks created before modes existed on the deep path.
+    #[serde(default)]
+    pub mode: TaskMode,
     #[serde(default)]
     pub plan: Vec<PlanStep>,
     #[serde(default)]
@@ -180,6 +198,7 @@ impl Task {
             agent_id: agent_id.into(),
             goal: goal.into(),
             status: TaskStatus::Created,
+            mode: TaskMode::Deep,
             plan: Vec::new(),
             current_step: 0,
             iteration: 0,
@@ -198,6 +217,18 @@ impl Task {
             last_progress_at: Some(now),
         }
     }
+}
+
+/// A stored summary that replaces older messages in the model context.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Compaction {
+    pub id: String,
+    pub session_id: String,
+    pub summary: String,
+    /// First message that stays verbatim after the summary.
+    pub first_kept_message_id: Option<String>,
+    pub tokens_before: usize,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

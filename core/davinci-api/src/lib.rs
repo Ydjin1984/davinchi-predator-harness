@@ -103,6 +103,8 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
         .route("/api/sessions/{id}", get(get_session).delete(delete_session))
         .route("/api/sessions/{id}/messages", get(session_messages))
         .route("/api/sessions/{id}/events", get(session_events))
+        .route("/api/sessions/{id}/compact", post(compact_session))
+        .route("/api/sessions/{id}/fork", post(fork_session))
         .route(
             "/api/sessions/{id}/attachments",
             // axum's default body limit is 2 MiB; attachments are advertised as
@@ -117,6 +119,7 @@ pub async fn serve(config_path: PathBuf) -> anyhow::Result<()> {
         .route("/api/tasks/{id}/cancel", post(cancel_task))
         .route("/api/tasks/{id}/pause", post(pause_task))
         .route("/api/tasks/{id}/resume", post(resume_task))
+        .route("/api/tasks/{id}/steer", post(steer_task))
         .route("/api/tasks/{id}/events", get(task_events))
         .route("/api/approvals", get(list_approvals))
         .route("/api/approvals/{id}", post(resolve_approval))
@@ -323,6 +326,7 @@ struct GeneralConfigBody {
     workspace_root: Option<String>,
     language: Option<String>,
     full_fs_access: Option<bool>,
+    context_files: Option<bool>,
 }
 
 async fn put_general_config(State(state): State<AppState>, Json(body): Json<GeneralConfigBody>) -> Result<Json<Value>, ApiError> {
@@ -341,7 +345,14 @@ async fn put_general_config(State(state): State<AppState>, Json(body): Json<Gene
         if let Some(full) = body.full_fs_access {
             c.permissions.full_fs_access = full;
         }
+        if let Some(enabled) = body.context_files {
+            c.context_files = enabled;
+        }
     })?;
+    // A new workspace means new AGENTS.md files; drop the mtime cache.
+    if body.workspace_root.is_some() {
+        state.runtime.context_files.invalidate();
+    }
     state.runtime.reload().await?;
     if let Some(full) = body.full_fs_access {
         state.runtime.store.audit(
@@ -357,6 +368,7 @@ async fn put_general_config(State(state): State<AppState>, Json(body): Json<Gene
         "workspace_root": cfg.workspace_root,
         "full_fs_access": cfg.permissions.full_fs_access,
         "allowed_roots": cfg.permissions.allowed_roots,
+        "context_files": cfg.context_files,
     })))
 }
 
@@ -506,8 +518,73 @@ async fn session_events(State(state): State<AppState>, Path(id): Path<String>, Q
     Ok(Json(json!({"events": events})))
 }
 
-async fn list_skills() -> Json<Value> {
-    Json(json!({"skills": davinci_core::skills::list()}))
+#[derive(Deserialize)]
+struct SteerBody {
+    message: String,
+}
+
+async fn steer_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SteerBody>,
+) -> Result<Json<Value>, ApiError> {
+    if body.message.trim().is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "message is empty".into()));
+    }
+    let task = state
+        .runtime
+        .store
+        .get_task(&id)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("task not found: {id}")))?;
+    if task.status.is_terminal() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "task is already finished; send a new message instead".into(),
+        ));
+    }
+    state.runtime.store.add_steering(&id, body.message.trim())?;
+    let pending = state.runtime.store.pending_steering(&id)?;
+    Ok(Json(json!({"ok": true, "pending": pending})))
+}
+
+#[derive(Deserialize)]
+struct ForkBody {
+    message_id: String,
+    title: Option<String>,
+}
+
+async fn fork_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ForkBody>,
+) -> Result<Json<Value>, ApiError> {
+    let title = body
+        .title
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| "Ветка".to_string());
+    let session = state.runtime.store.fork_session(&id, &body.message_id, &title)?;
+    Ok(Json(json!({"session": session})))
+}
+
+async fn compact_session(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let compaction = state.runtime.compact_session(&id).await?;
+    Ok(Json(json!({
+        "ok": compaction.is_some(),
+        "compaction": compaction,
+    })))
+}
+
+async fn list_skills(State(state): State<AppState>) -> Json<Value> {
+    let cfg = state.runtime.app_config();
+    state
+        .runtime
+        .skills
+        .ensure_fresh(std::path::Path::new(&cfg.workspace_root), &[], std::time::Duration::from_secs(30));
+    let entries = state.runtime.skills.list();
+    Json(json!({
+        "skills": entries,
+        "count": entries.len(),
+    }))
 }
 
 /// Store chat attachments inside the workspace so the agent can read them with
@@ -618,6 +695,8 @@ struct ChatBody {
     session_id: Option<String>,
     agent_id: Option<String>,
     message: String,
+    /// "deep" (default) runs plan and verification, "fast" answers directly.
+    mode: Option<String>,
 }
 
 async fn chat(State(state): State<AppState>, Json(body): Json<ChatBody>) -> Result<Json<Value>, ApiError> {
@@ -632,7 +711,20 @@ async fn chat(State(state): State<AppState>, Json(body): Json<ChatBody>) -> Resu
         }
     }
     let agent = body.agent_id.unwrap_or_else(|| "orchestrator".into());
-    let task = state.runtime.start_task(body.session_id, &agent, &body.message).await?;
+    let mode = match body.mode.as_deref() {
+        None | Some("") | Some("deep") => davinci_core::model::TaskMode::Deep,
+        Some("fast") => davinci_core::model::TaskMode::Fast,
+        Some(other) => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("unknown mode {other}; use fast or deep"),
+            ))
+        }
+    };
+    let task = state
+        .runtime
+        .start_task_mode(body.session_id, &agent, &body.message, mode)
+        .await?;
     Ok(Json(json!({"task": task})))
 }
 

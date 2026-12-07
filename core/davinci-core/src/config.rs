@@ -170,6 +170,20 @@ pub struct AppConfig {
     pub agents: Vec<AgentProfile>,
     pub max_parallel_tasks: usize,
     pub log_level: String,
+    /// Load AGENTS.md and friends from the workspace and its ancestors.
+    #[serde(default = "default_true")]
+    pub context_files: bool,
+    /// Token budget for the whole project-rules block.
+    #[serde(default = "default_context_files_tokens")]
+    pub context_files_max_tokens: usize,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_context_files_tokens() -> usize {
+    12_000
 }
 
 impl Default for AppConfig {
@@ -381,6 +395,8 @@ impl Default for AppConfig {
             agents,
             max_parallel_tasks: 3,
             log_level: "info".into(),
+            context_files: true,
+            context_files_max_tokens: 12_000,
         }
     }
 }
