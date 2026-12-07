@@ -44,16 +44,23 @@ jobs:
         run: cargo build --workspace --all-targets
 
       # Split per binary on purpose: a failing step name pinpoints the test
-      # target, which is what you need when the log is not at hand.
+      # target, which is what you need when the log is not at hand. `always()`
+      # keeps the rest running so one run reports every broken suite, not just
+      # the first.
       - name: Unit tests
+        if: always()
         run: cargo test -p davinci-core --lib
       - name: Agent loop tests
+        if: always()
         run: cargo test -p davinci-core --test agent_loop
       - name: MCP stdio tests
+        if: always()
         run: cargo test -p davinci-core --test mcp_stdio
       - name: MCP HTTP tests
+        if: always()
         run: cargo test -p davinci-core --test mcp_http
       - name: CLI tests
+        if: always()
         run: cargo test -p davinci-cli
 
       - name: Clippy (advisory)

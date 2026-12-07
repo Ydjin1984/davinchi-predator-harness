@@ -304,6 +304,9 @@ mod tests {
         assert_eq!(c.decision, Decision::Deny);
     }
 
+    /// Windows compares paths case-insensitively, so a case-only difference
+    /// must not be read as "outside the allowed root".
+    #[cfg(windows)]
     #[tokio::test]
     async fn windows_paths_are_case_insensitive() {
         let m = manager();
@@ -312,6 +315,29 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(c.decision, Decision::Deny, "case-only difference must not deny");
+    }
+
+    /// Unix is case-sensitive: `/work` and `/WORK` are different directories,
+    /// so the uppercase path is genuinely outside the allowed root. This is the
+    /// intended behaviour on Linux, not a portability gap.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn unix_paths_are_case_sensitive() {
+        let m = PermissionManager::new(PermissionsConfig {
+            allowed_roots: vec!["/work".into()],
+            require_approval_for_writes: true,
+            ..Default::default()
+        });
+        let inside = m
+            .check("fs_read", ToolPermission::ReadOnly, &json!({"path":"/work/a.txt"}))
+            .await
+            .unwrap();
+        assert_ne!(inside.decision, Decision::Deny, "/work/a.txt is inside /work");
+        let outside = m
+            .check("fs_read", ToolPermission::ReadOnly, &json!({"path":"/WORK/a.txt"}))
+            .await
+            .unwrap();
+        assert_eq!(outside.decision, Decision::Deny, "/WORK is not /work on Unix");
     }
 
     #[cfg(windows)]
